@@ -215,69 +215,45 @@ async function submitWorkflow(workflow, apiKey) {
   return data.prompt_id;
 }
 
-async function waitForCompletion(promptId, apiKey) {
-  const timeoutMs = 15 * 60 * 1000;
-  const startedAt = Date.now();
-  const wsUrl = `wss://cloud.comfy.org/ws?clientId=${randomUUID()}&token=${encodeURIComponent(apiKey)}`;
+// Comfy Cloud reports "success" on completion, not "completed" -- the value the
+// old websocket-fallback poller looked for, which is why it never resolved.
+const DONE_STATES = new Set(["success", "completed"]);
+const FAILED_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
 
-  return new Promise((resolvePromise, reject) => {
-    const outputs = {};
-    const ws = new WebSocket(wsUrl);
-    const timer = setTimeout(() => {
-      ws.close();
-      reject(new Error("Job timed out after 15 minutes."));
-    }, timeoutMs);
-
-    ws.addEventListener("message", (event) => {
-      if (typeof event.data !== "string") return;
-      const message = JSON.parse(event.data);
-      const data = message.data || {};
-      if (data.prompt_id && data.prompt_id !== promptId) return;
-
-      if (message.type === "executed" && data.output) {
-        outputs[data.node] = data.output;
-      }
-
-      if (message.type === "execution_success") {
-        clearTimeout(timer);
-        ws.close();
-        resolvePromise(outputs);
-      }
-
-      if (message.type === "execution_error") {
-        clearTimeout(timer);
-        ws.close();
-        reject(new Error(data.exception_message || "Comfy Cloud execution failed."));
-      }
-    });
-
-    ws.addEventListener("error", async () => {
-      try {
-        const status = await pollJobStatus(promptId, apiKey, startedAt, timeoutMs);
-        if (status.status === "completed") {
-          resolvePromise(outputs);
-        } else {
-          reject(new Error(`WebSocket failed and job status is ${status.status || "unknown"}.`));
-        }
-      } catch (error) {
-        reject(error);
-      }
-    });
-  });
+function normalizeState(status) {
+  const value = String(status || "").toLowerCase();
+  if (DONE_STATES.has(value)) return "success";
+  if (FAILED_STATES.has(value)) return "failed";
+  return "running";
 }
 
-async function pollJobStatus(promptId, apiKey, startedAt, timeoutMs) {
-  while (Date.now() - startedAt < timeoutMs) {
-    const response = await fetch(`${COMFYUI_ENDPOINT}/api/job/${promptId}/status`, {
-      headers: { "X-API-Key": apiKey },
-    });
-    const body = await readResponse(response);
-    if (!response.ok) throw new Error(`Status check failed: ${body}`);
-    const data = JSON.parse(body);
-    if (["completed", "failed", "cancelled"].includes(data.status)) return data;
-    await delay(4000);
+async function comfyGet(path, apiKey) {
+  const response = await fetch(`${COMFYUI_ENDPOINT}${path}`, {
+    headers: { "X-API-Key": apiKey },
+  });
+  const body = await readResponse(response);
+  if (!response.ok) throw new Error(`Comfy Cloud ${path} failed (${response.status}): ${body.slice(0, 200)}`);
+  return body ? JSON.parse(body) : null;
+}
+
+/**
+ * One non-blocking look at a job. collectAssets only reads static node fields
+ * (class_type, filename_prefix, _meta.title), so the base graph is enough here.
+ */
+async function readJobState(promptId, apiKey) {
+  const job = await comfyGet(`/api/job/${encodeURIComponent(promptId)}/status`, apiKey);
+  const state = normalizeState(job?.status);
+
+  if (state === "failed") {
+    return { state, error: job?.error_message || "Comfy Cloud job failed." };
   }
-  throw new Error("Job status polling timed out.");
+  if (state === "running") {
+    return { state };
+  }
+
+  const history = await comfyGet(`/api/history_v2/${encodeURIComponent(promptId)}`, apiKey);
+  const outputs = history?.[promptId]?.outputs || {};
+  return { state, outputs: collectAssets(workflowGraph, outputs), rawOutputs: outputs };
 }
 
 function delay(ms) {
@@ -497,9 +473,9 @@ const server = http.createServer(async (req, res) => {
           workflow["157"].inputs.image = body.clientOutfit.name;
         }
 
+        // Submit and return immediately. Renders take 3-11 minutes, well past
+        // any serverless request limit, so the browser polls /api/workflow/status.
         const promptId = await submitWorkflow(workflow, apiKey);
-        const outputs = await waitForCompletion(promptId, apiKey);
-        const assets = collectAssets(workflow, outputs);
 
         sendJson(res, {
           promptId,
@@ -507,14 +483,36 @@ const server = http.createServer(async (req, res) => {
           activeNodeId: payload.activeNodeId,
           activeNodeTitle: payload.activeNodeTitle,
           selectedEditorialNodeId: payload.selectedEditorialNodeId,
-          outputs: assets,
-          rawOutputs: outputs,
         });
       } catch (error) {
         sendJson(res, {
           error: "Workflow execution failed",
           message: error instanceof Error ? error.message : "Unknown error",
         }, 400);
+      }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/workflow/status") {
+      try {
+        const apiKey = getApiKey();
+        if (!apiKey) {
+          sendJson(res, { error: "Missing COMFY_CLOUD_API_KEY in .env.local." }, 500);
+          return;
+        }
+
+        const promptId = url.searchParams.get("promptId");
+        if (!promptId) {
+          sendJson(res, { error: "Missing promptId." }, 400);
+          return;
+        }
+
+        sendJson(res, await readJobState(promptId, apiKey));
+      } catch (error) {
+        sendJson(res, {
+          error: "Status check failed",
+          message: error instanceof Error ? error.message : "Unknown error",
+        }, 502);
       }
       return;
     }

@@ -24,6 +24,17 @@ const EDITORIAL_SOURCES = [
   { key: "editorial-3", label: "Editorial 3", nodeId: "300:295", subtitle: "Alternate editorial frame" },
 ];
 
+// Vercel rejects request bodies over 4.5 MB before they reach the function, so
+// references are downscaled in the browser to stay comfortably under it.
+const MAX_UPLOAD_EDGE = 1536;
+const FALLBACK_UPLOAD_EDGE = 1024;
+const UPLOAD_QUALITY = 0.9;
+const FALLBACK_UPLOAD_QUALITY = 0.75;
+const MAX_TOTAL_UPLOAD_BYTES = 4 * 1024 * 1024;
+
+const POLL_INTERVAL_MS = 5000;
+const MAX_WAIT_MS = 20 * 60 * 1000;
+
 const referenceGrid = document.getElementById("referenceGrid");
 const wardrobeModes = document.getElementById("wardrobeModes");
 const wardrobeGroupsHost = document.getElementById("wardrobeGroups");
@@ -73,7 +84,7 @@ await init().catch((error) => {
 
 async function init() {
   const response = await fetch("/api/intake");
-  const data = await response.json();
+  const data = await readJsonResponse(response, "Failed to load intake");
 
   state.workflowSummary = data.workflow ?? null;
   state.wardrobeGroups = data.wardrobeGroups ?? [];
@@ -370,6 +381,97 @@ function getWardrobePayload() {
   };
 }
 
+/**
+ * Platform errors (413, 504, gateway pages) come back as plain text, so parsing
+ * JSON before checking response.ok replaces the real reason with a parser error.
+ */
+async function readJsonResponse(response, fallbackMessage) {
+  const text = await response.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+
+  if (!response.ok) {
+    const detail = data?.error || data?.message
+      || text.trim().split("\n").find(Boolean)
+      || `${response.status} ${response.statusText}`;
+    throw new Error(`${fallbackMessage}: ${String(detail).slice(0, 180)}`);
+  }
+
+  return data ?? {};
+}
+
+async function shrinkImage(file, maxEdge, quality) {
+  const bitmap = await createImageBitmap(file);
+  const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+  if (!blob) throw new Error(`Could not process ${file.name}`);
+
+  const name = `${file.name.replace(/\.[^.]+$/, "")}.jpg`;
+  return new File([blob], name, { type: "image/jpeg" });
+}
+
+function totalBytes(files) {
+  return files.reduce((sum, file) => sum + (file?.size || 0), 0);
+}
+
+/** Downscales once, then harder if the batch still would not fit. */
+async function prepareUploads(files) {
+  let prepared = await Promise.all(files.map((file) => shrinkImage(file, MAX_UPLOAD_EDGE, UPLOAD_QUALITY)));
+
+  if (totalBytes(prepared) > MAX_TOTAL_UPLOAD_BYTES) {
+    prepared = await Promise.all(
+      prepared.map((file) => shrinkImage(file, FALLBACK_UPLOAD_EDGE, FALLBACK_UPLOAD_QUALITY)),
+    );
+  }
+
+  if (totalBytes(prepared) > MAX_TOTAL_UPLOAD_BYTES) {
+    throw new Error("Reference images are too large to upload even after compression. Try smaller files.");
+  }
+
+  return prepared;
+}
+
+/**
+ * The render runs for 3-11 minutes, far beyond any serverless request limit, so
+ * the wait happens here rather than inside the function.
+ */
+async function waitForOutputs(promptId) {
+  const startedAt = Date.now();
+
+  while (Date.now() - startedAt < MAX_WAIT_MS) {
+    const response = await fetch(`/api/workflow/status?promptId=${encodeURIComponent(promptId)}`);
+    const status = await readJsonResponse(response, "Status check failed");
+
+    if (status.state === "failed") throw new Error(status.error || "Comfy Cloud job failed.");
+    if (status.state === "success") return status.outputs || [];
+
+    renderWaiting(Date.now() - startedAt);
+    await sleep(POLL_INTERVAL_MS);
+  }
+
+  throw new Error("Timed out after 20 minutes. The job may still finish in Comfy Cloud.");
+}
+
+function renderWaiting(elapsedMs) {
+  const seconds = Math.floor(elapsedMs / 1000);
+  const clock = `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+  resultGridEmptyState(`Rendering on Comfy Cloud... ${clock} elapsed. Typical runs take 3-11 minutes.`);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function refreshPayload() {
   modeLabel.textContent = state.workflowMode;
   selectionHint.textContent = state.wardrobeSource === "client"
@@ -398,10 +500,7 @@ async function refreshPayload() {
       }),
     });
 
-    const payload = await response.json();
-    if (!response.ok) {
-      throw new Error(payload.message || payload.error || "Workflow preview failed");
-    }
+    const payload = await readJsonResponse(response, "Workflow preview failed");
 
     state.payload = payload;
     activeNodeLabel.textContent = `${state.payload.activeNodeTitle} (${state.payload.activeNodeId})`;
@@ -444,34 +543,42 @@ async function runGeneration(mode) {
     formData.set("wardrobe", JSON.stringify(getWardrobePayload()));
     formData.set("selectedEditorialNodeId", getEditorialSource().nodeId);
     formData.set("references", JSON.stringify(getReferencePayload()));
-    if (state.clientOutfit?.file) {
-      formData.set("clientOutfit", state.clientOutfit.file, state.clientOutfit.file.name);
+    const sourceFiles = state.references.map((ref) => ref.file);
+    if (state.clientOutfit?.file) sourceFiles.push(state.clientOutfit.file);
+
+    button.textContent = "Preparing images...";
+    const prepared = await prepareUploads(sourceFiles);
+
+    prepared.slice(0, 4).forEach((file, index) => {
+      formData.set(`ref${index + 1}`, file, file.name);
+    });
+    if (state.clientOutfit?.file && prepared[4]) {
+      formData.set("clientOutfit", prepared[4], prepared[4].name);
     }
 
-    state.references.forEach((ref, index) => {
-      if (ref?.file) {
-        formData.set(`ref${index + 1}`, ref.file, ref.file.name);
-      }
-    });
-
+    button.textContent = "Submitting to Comfy Cloud...";
     const response = await fetch("/api/workflow/run", {
       method: "POST",
       body: formData,
     });
-    const payload = await response.json();
-    if (!response.ok) throw new Error(payload.error || payload.message || "Generation failed");
+    const submitted = await readJsonResponse(response, "Generation failed");
 
-    if (payload.outputs?.length) {
-      state.latestOutputs = payload.outputs;
-      renderResults(payload.outputs);
+    button.textContent = "Rendering...";
+    renderWaiting(0);
+    const outputs = await waitForOutputs(submitted.promptId);
 
+    state.latestOutputs = outputs;
+    if (outputs.length) {
+      renderResults(outputs);
+    } else {
+      resultGridEmptyState("Job finished but returned no downloadable outputs.");
     }
 
     state.workflowMode = mode;
     updateSelectionLabels();
     await refreshPayload();
     setStep(2);
-    showToast("Character download generated.");
+    showToast(`Done: ${outputs.length} asset${outputs.length === 1 ? "" : "s"} generated.`);
   } catch (error) {
     showToast(error.message, true);
     resultGridEmptyState(error.message);
