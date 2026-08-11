@@ -24,13 +24,18 @@ const EDITORIAL_SOURCES = [
   { key: "editorial-3", label: "Editorial 3", nodeId: "300:295", subtitle: "Alternate editorial frame" },
 ];
 
-// Vercel rejects request bodies over 4.5 MB before they reach the function, so
-// references are downscaled in the browser to stay comfortably under it.
-const MAX_UPLOAD_EDGE = 1536;
-const FALLBACK_UPLOAD_EDGE = 1024;
-const UPLOAD_QUALITY = 0.9;
-const FALLBACK_UPLOAD_QUALITY = 0.75;
-const MAX_TOTAL_UPLOAD_BYTES = 4 * 1024 * 1024;
+// Vercel answers 503 "The deployment is currently unavailable" once a multipart
+// body of real (incompressible) image data passes roughly 1 MB -- measured on
+// this deployment: 0.80 MB total succeeds, 1.45 MB fails. Compressible filler
+// survives far longer, so do not re-measure this with synthetic data.
+// Each rung is tried in order until the batch fits the budget.
+const UPLOAD_STEPS = [
+  { edge: 1280, quality: 0.82 },
+  { edge: 1024, quality: 0.75 },
+  { edge: 832, quality: 0.68 },
+  { edge: 640, quality: 0.6 },
+];
+const MAX_TOTAL_UPLOAD_BYTES = 800 * 1024;
 
 const POLL_INTERVAL_MS = 5000;
 const MAX_WAIT_MS = 20 * 60 * 1000;
@@ -398,7 +403,11 @@ async function readJsonResponse(response, fallbackMessage) {
     const detail = data?.error || data?.message
       || text.trim().split("\n").find(Boolean)
       || `${response.status} ${response.statusText}`;
-    throw new Error(`${fallbackMessage}: ${String(detail).slice(0, 180)}`);
+    // Vercel rejects oversized uploads at the edge with an opaque 503/413.
+    const hint = !data && (response.status === 503 || response.status === 413)
+      ? " (the upload was most likely too large -- try smaller reference images)"
+      : "";
+    throw new Error(`${fallbackMessage}: ${String(detail).slice(0, 180)}${hint}`);
   }
 
   return data ?? {};
@@ -424,21 +433,17 @@ function totalBytes(files) {
   return files.reduce((sum, file) => sum + (file?.size || 0), 0);
 }
 
-/** Downscales once, then harder if the batch still would not fit. */
+/** Steps down through UPLOAD_STEPS until the whole batch fits the budget. */
 async function prepareUploads(files) {
-  let prepared = await Promise.all(files.map((file) => shrinkImage(file, MAX_UPLOAD_EDGE, UPLOAD_QUALITY)));
+  let prepared = null;
 
-  if (totalBytes(prepared) > MAX_TOTAL_UPLOAD_BYTES) {
-    prepared = await Promise.all(
-      prepared.map((file) => shrinkImage(file, FALLBACK_UPLOAD_EDGE, FALLBACK_UPLOAD_QUALITY)),
-    );
+  for (const step of UPLOAD_STEPS) {
+    prepared = await Promise.all(files.map((file) => shrinkImage(file, step.edge, step.quality)));
+    if (totalBytes(prepared) <= MAX_TOTAL_UPLOAD_BYTES) return prepared;
   }
 
-  if (totalBytes(prepared) > MAX_TOTAL_UPLOAD_BYTES) {
-    throw new Error("Reference images are too large to upload even after compression. Try smaller files.");
-  }
-
-  return prepared;
+  const mb = (totalBytes(prepared) / 1024 / 1024).toFixed(1);
+  throw new Error(`Images still total ${mb} MB after compression, over the ${Math.round(MAX_TOTAL_UPLOAD_BYTES / 1024)} KB upload limit. Try simpler or smaller images.`);
 }
 
 /**
