@@ -217,14 +217,31 @@ async function submitWorkflow(workflow, apiKey) {
 
 // Comfy Cloud reports "success" on completion, not "completed" -- the value the
 // old websocket-fallback poller looked for, which is why it never resolved.
+// "lost" means the GPU server running the job died.
 const DONE_STATES = new Set(["success", "completed"]);
-const FAILED_STATES = new Set(["failed", "error", "cancelled", "canceled"]);
+const FAILED_STATES = new Set(["failed", "error", "cancelled", "canceled", "lost", "timeout", "expired"]);
 
 function normalizeState(status) {
   const value = String(status || "").toLowerCase();
   if (DONE_STATES.has(value)) return "success";
   if (FAILED_STATES.has(value)) return "failed";
   return "running";
+}
+
+/**
+ * Comfy Cloud packs a JSON blob into error_message. Any job carrying one is
+ * dead regardless of the status string, so unknown terminal states (like
+ * "lost") cannot strand the client in an endless poll.
+ */
+function describeJobError(job) {
+  const raw = job?.error_message;
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed.exception_message || parsed.message || raw;
+  } catch {
+    return raw;
+  }
 }
 
 async function comfyGet(path, apiKey) {
@@ -242,18 +259,19 @@ async function comfyGet(path, apiKey) {
  */
 async function readJobState(promptId, apiKey) {
   const job = await comfyGet(`/api/job/${encodeURIComponent(promptId)}/status`, apiKey);
-  const state = normalizeState(job?.status);
+  const jobError = describeJobError(job);
+  const state = jobError ? "failed" : normalizeState(job?.status);
 
   if (state === "failed") {
-    return { state, error: job?.error_message || "Comfy Cloud job failed." };
+    return { state, status: job?.status, error: jobError || "Comfy Cloud job failed." };
   }
   if (state === "running") {
-    return { state };
+    return { state, status: job?.status };
   }
 
   const history = await comfyGet(`/api/history_v2/${encodeURIComponent(promptId)}`, apiKey);
   const outputs = history?.[promptId]?.outputs || {};
-  return { state, outputs: collectAssets(workflowGraph, outputs), rawOutputs: outputs };
+  return { state, status: job?.status, outputs: collectAssets(workflowGraph, outputs), rawOutputs: outputs };
 }
 
 function delay(ms) {
