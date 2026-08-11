@@ -1,7 +1,4 @@
+.env.local
+.env
 node_modules/
 node
-.env
-.env.local
-.DS_Store
-.vercel
-outputs/
