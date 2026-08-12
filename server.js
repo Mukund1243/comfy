@@ -71,15 +71,6 @@ async function readJsonBody(req) {
   return raw ? JSON.parse(raw) : {};
 }
 
-async function readRequest(req) {
-  return await new Promise((resolvePromise, reject) => {
-    const chunks = [];
-    req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => resolvePromise(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
 async function serveStatic(res, pathname) {
   const safeName = pathname === "/" ? "/index.html" : pathname;
   const filePath = join(PUBLIC_DIR, safeName);
@@ -121,46 +112,41 @@ function normalizeBody(fields = {}) {
   return body;
 }
 
-function trimMultipartTail(buffer) {
-  if (buffer.length >= 2 && buffer.at(-2) === 13 && buffer.at(-1) === 10) {
-    return buffer.subarray(0, -2);
+const REQUIRED_REFERENCES = 4;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+
+/**
+ * Turns the base64 images from a JSON body into the { filename, type, buffer }
+ * shape uploadImage already expects. Throws a user-facing message on bad input
+ * rather than letting a malformed upload reach Comfy Cloud.
+ */
+function decodeImages(entries, label) {
+  if (!Array.isArray(entries)) {
+    throw new Error(`Missing ${label} images.`);
   }
-  return buffer;
-}
 
-async function parseMultipart(req) {
-  const contentType = req.headers["content-type"] || "";
-  const match = contentType.match(/boundary=(?:"([^"]+)"|([^;]+))/i);
-  if (!match) throw new Error("Expected multipart/form-data request.");
-
-  const boundary = `--${match[1] || match[2]}`;
-  const buffer = await readRequest(req);
-  const parts = buffer.toString("binary").split(boundary).slice(1, -1);
-  const fields = {};
-  const files = {};
-
-  for (const rawPart of parts) {
-    const part = rawPart.replace(/^\r\n/, "").replace(/\r\n$/, "");
-    const index = part.indexOf("\r\n\r\n");
-    if (index === -1) continue;
-
-    const headerText = part.slice(0, index);
-    const bodyBinary = part.slice(index + 4);
-    const name = /name="([^"]+)"/.exec(headerText)?.[1];
-    if (!name) continue;
-
-    const filename = /filename="([^"]*)"/.exec(headerText)?.[1];
-    const type = /Content-Type:\s*([^\r\n]+)/i.exec(headerText)?.[1] || "application/octet-stream";
-    const body = Buffer.from(bodyBinary, "binary");
-
-    if (filename) {
-      files[name] = { filename, type, buffer: trimMultipartTail(body) };
-    } else {
-      fields[name] = body.toString("utf8").trim();
+  return entries.map((entry, index) => {
+    const position = `${label} ${index + 1}`;
+    if (!entry || typeof entry.data !== "string" || !entry.data) {
+      throw new Error(`${position} is missing image data.`);
     }
-  }
 
-  return { fields, files };
+    const type = typeof entry.type === "string" && entry.type.startsWith("image/")
+      ? entry.type
+      : "image/jpeg";
+
+    const buffer = Buffer.from(entry.data, "base64");
+    if (!buffer.length) throw new Error(`${position} decoded to an empty image.`);
+    if (buffer.length > MAX_IMAGE_BYTES) {
+      throw new Error(`${position} is larger than ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)} MB.`);
+    }
+
+    const filename = typeof entry.name === "string" && entry.name.trim()
+      ? entry.name.trim().slice(0, 120)
+      : `${label.replace(/\s+/g, "-")}-${index + 1}.jpg`;
+
+    return { filename, type, buffer };
+  });
 }
 
 async function uploadImage(file, apiKey) {
@@ -462,11 +448,24 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const { fields, files } = await parseMultipart(req);
-        const body = normalizeBody(fields);
-        const references = ["ref1", "ref2", "ref3", "ref4"].map((name) => files[name]).filter(Boolean);
-        if (references.length !== 4) {
-          sendJson(res, { error: "Please upload exactly 4 reference images." }, 400);
+        const body = normalizeBody(await readJsonBody(req));
+
+        // Images arrive base64 inside JSON: Vercel rejects multipart bodies of
+        // real image data above ~1 MB, while JSON carries 4 MB.
+        let references;
+        let clientOutfit = null;
+        try {
+          references = decodeImages(body.referenceImages, "reference");
+          if (body.clientOutfitImage) {
+            [clientOutfit] = decodeImages([body.clientOutfitImage], "client outfit");
+          }
+        } catch (error) {
+          sendJson(res, { error: error.message }, 400);
+          return;
+        }
+
+        if (references.length !== REQUIRED_REFERENCES) {
+          sendJson(res, { error: `Please upload exactly ${REQUIRED_REFERENCES} reference images.` }, 400);
           return;
         }
 
@@ -475,8 +474,8 @@ const server = http.createServer(async (req, res) => {
           uploadedRefs.push(await uploadImage(file, apiKey));
         }
 
-        if (files.clientOutfit) {
-          const uploadedOutfit = await uploadImage(files.clientOutfit, apiKey);
+        if (clientOutfit) {
+          const uploadedOutfit = await uploadImage(clientOutfit, apiKey);
           body.clientOutfit = {
             ...(body.clientOutfit || {}),
             name: uploadedOutfit.filename,
@@ -487,9 +486,6 @@ const server = http.createServer(async (req, res) => {
         const payload = buildComfyUIPayload(workflowGraph, body);
         const workflow = JSON.parse(JSON.stringify(payload.workflow));
         patchReferenceNodes(workflow, uploadedRefs);
-        if (body.clientOutfit?.name && workflow["157"]?.inputs) {
-          workflow["157"].inputs.image = body.clientOutfit.name;
-        }
 
         // Submit and return immediately. Renders take 3-11 minutes, well past
         // any serverless request limit, so the browser polls /api/workflow/status.

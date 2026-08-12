@@ -24,18 +24,23 @@ const EDITORIAL_SOURCES = [
   { key: "editorial-3", label: "Editorial 3", nodeId: "420", subtitle: "Alternate editorial frame" },
 ];
 
-// Vercel answers 503 "The deployment is currently unavailable" once a multipart
-// body of real (incompressible) image data passes roughly 1 MB -- measured on
-// this deployment: 0.80 MB total succeeds, 1.45 MB fails. Compressible filler
-// survives far longer, so do not re-measure this with synthetic data.
-// Each rung is tried in order until the batch fits the budget.
+const REFERENCE_COUNT = 4;
+
+// Images ride base64 inside a JSON body. Measured on this deployment: a JSON
+// body carries 4 MB of incompressible data, while multipart of the same data
+// dies at ~1.2 MB with an opaque 503. Base64 inflates by 4/3, so 2.2 MB of
+// image bytes lands near 2.9 MB encoded, inside that ceiling with margin.
+// Note: compressible filler survives far longer, so do not re-measure these
+// limits with synthetic repeated bytes -- it will read far too optimistic.
+// Each rung is tried in order until the whole batch fits the budget.
 const UPLOAD_STEPS = [
-  { edge: 1280, quality: 0.82 },
-  { edge: 1024, quality: 0.75 },
-  { edge: 832, quality: 0.68 },
-  { edge: 640, quality: 0.6 },
+  { edge: 2048, quality: 0.9 },
+  { edge: 1536, quality: 0.85 },
+  { edge: 1280, quality: 0.8 },
+  { edge: 1024, quality: 0.72 },
+  { edge: 832, quality: 0.65 },
 ];
-const MAX_TOTAL_UPLOAD_BYTES = 800 * 1024;
+const MAX_TOTAL_UPLOAD_BYTES = 2.2 * 1024 * 1024;
 
 const POLL_INTERVAL_MS = 5000;
 const MAX_WAIT_MS = 20 * 60 * 1000;
@@ -433,6 +438,24 @@ function totalBytes(files) {
   return files.reduce((sum, file) => sum + (file?.size || 0), 0);
 }
 
+/** Reads a File as bare base64, without the data: URL prefix. */
+function toBase64Image(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onload = () => {
+      const result = String(reader.result);
+      const comma = result.indexOf(",");
+      resolve({
+        name: file.name,
+        type: file.type || "image/jpeg",
+        data: comma === -1 ? result : result.slice(comma + 1),
+      });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 /** Steps down through UPLOAD_STEPS until the whole batch fits the budget. */
 async function prepareUploads(files) {
   let prepared = null;
@@ -538,33 +561,30 @@ async function runGeneration(mode) {
   setStep(2);
 
   try {
-    const formData = new FormData();
-    formData.set("client_id", state.clientId);
-    formData.set("mode", mode);
-    formData.set("prompt", promptInput.value);
-    formData.set("seed", String(state.seed));
-    formData.set("width", String(state.width));
-    formData.set("height", String(state.height));
-    formData.set("wardrobe", JSON.stringify(getWardrobePayload()));
-    formData.set("selectedEditorialNodeId", getEditorialSource().nodeId);
-    formData.set("references", JSON.stringify(getReferencePayload()));
     const sourceFiles = state.references.map((ref) => ref.file);
     if (state.clientOutfit?.file) sourceFiles.push(state.clientOutfit.file);
 
     button.textContent = "Preparing images...";
     const prepared = await prepareUploads(sourceFiles);
-
-    prepared.slice(0, 4).forEach((file, index) => {
-      formData.set(`ref${index + 1}`, file, file.name);
-    });
-    if (state.clientOutfit?.file && prepared[4]) {
-      formData.set("clientOutfit", prepared[4], prepared[4].name);
-    }
+    const encoded = await Promise.all(prepared.map(toBase64Image));
 
     button.textContent = "Submitting to Comfy Cloud...";
     const response = await fetch("/api/workflow/run", {
       method: "POST",
-      body: formData,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: state.clientId,
+        mode,
+        prompt: promptInput.value,
+        seed: state.seed,
+        width: state.width,
+        height: state.height,
+        wardrobe: getWardrobePayload(),
+        selectedEditorialNodeId: getEditorialSource().nodeId,
+        references: getReferencePayload(),
+        referenceImages: encoded.slice(0, REFERENCE_COUNT),
+        clientOutfitImage: state.clientOutfit?.file ? encoded[REFERENCE_COUNT] : null,
+      }),
     });
     const submitted = await readJsonResponse(response, "Generation failed");
 
