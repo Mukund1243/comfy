@@ -2,4 +2,6 @@
 .env
 node_modules/
 node
+data/
+public/generated/
 .vercel

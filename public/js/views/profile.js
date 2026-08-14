@@ -1,0 +1,117 @@
+import { getTalent, deleteTalent } from "../api.js";
+import { escapeHtml, showToast } from "../util.js";
+import { goToRoster } from "../router.js";
+
+const OUTPUT_ORDER = [
+  ["characterDownload", "Character download"],
+  ["editorial1", "Editorial 1"],
+  ["editorial2", "Editorial 2"],
+  ["editorial3", "Editorial 3"],
+];
+
+let bound = false;
+let currentTalent = null;
+
+function bindOnce() {
+  if (bound) return;
+  bound = true;
+
+  document.getElementById("pfBack").addEventListener("click", goToRoster);
+  document.querySelector('[data-nav="roster"]').addEventListener("click", goToRoster);
+  document.getElementById("pfDelete").addEventListener("click", async () => {
+    if (!currentTalent) return;
+    if (!confirm(`Delete "${currentTalent.name}" from your library? This can't be undone.`)) return;
+    try {
+      await deleteTalent(currentTalent.id);
+      showToast(`Deleted "${currentTalent.name}".`);
+      goToRoster();
+    } catch (error) {
+      showToast(error.message, true);
+    }
+  });
+
+  const subs = Array.from(document.querySelectorAll("#subnav a"));
+  subs.forEach((a) => {
+    a.addEventListener("click", () => {
+      const el = document.getElementById(a.dataset.t);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+      setSub(a.dataset.t);
+    });
+  });
+
+  if ("IntersectionObserver" in window) {
+    const io = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        if (entry.isIntersecting) setSub(entry.target.id);
+      });
+    }, { rootMargin: "-40% 0px -55% 0px" });
+    ["assets", "twin", "motion"].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) io.observe(el);
+    });
+  }
+}
+
+function setSub(t) {
+  document.querySelectorAll("#subnav a").forEach((a) => a.classList.toggle("on", a.dataset.t === t));
+}
+
+function outputCard(label, asset) {
+  if (!asset) return "";
+  return `
+    <div>
+      <div class="vp filled">
+        <span class="tag pill iris" style="font-size:11px;padding:3px 9px">${escapeHtml(label)}</span>
+        <img src="${asset.url}" alt="${escapeHtml(label)}">
+      </div>
+      <div style="margin-top:10px"><a class="btn sm" href="${asset.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download</a></div>
+    </div>
+  `;
+}
+
+export async function renderProfile(id) {
+  bindOnce();
+  setSub("assets");
+
+  document.getElementById("pfName").textContent = "Loading...";
+  document.getElementById("pfRefs").innerHTML = "";
+  document.getElementById("pfTwinGrid").innerHTML = "";
+  document.getElementById("pfVideoHost").innerHTML = "";
+  document.getElementById("pfWardrobeMeta").innerHTML = "";
+
+  let talent;
+  try {
+    talent = await getTalent(id);
+  } catch (error) {
+    currentTalent = null;
+    document.getElementById("pfName").textContent = "Not found";
+    document.getElementById("pfRefs").innerHTML = `<div class="empty-roster">${escapeHtml(error.message)}</div>`;
+    return;
+  }
+
+  currentTalent = talent;
+  document.getElementById("pfName").textContent = talent.name;
+
+  const refs = talent.references ?? [];
+  document.getElementById("pfRefs").innerHTML = refs.length
+    ? refs.map((ref, i) => `<div class="thumb filled"><img src="${ref.url}" alt="Reference ${i + 1}"></div>`).join("")
+    : Array.from({ length: 4 }, () => `<div class="thumb"><svg class="ic" style="width:20px;height:20px"><use href="#i-image"/></svg></div>`).join("");
+
+  const wardrobe = talent.wardrobe || {};
+  const wardrobeLabel = talent.clientOutfitUsed
+    ? "Client-uploaded outfit"
+    : [wardrobe.mode, wardrobe.shirtId, wardrobe.pantsId, wardrobe.dressId].filter(Boolean).join(" · ");
+  document.getElementById("pfWardrobeMeta").innerHTML = `
+    <div class="stat"><div class="k">Wardrobe</div><div class="v">${escapeHtml(wardrobeLabel || "—")}</div></div>
+  `;
+
+  document.getElementById("pfTwinGrid").innerHTML = OUTPUT_ORDER
+    .map(([key, label]) => outputCard(label, talent.assets?.[key]))
+    .join("");
+
+  const video = talent.assets?.video;
+  document.getElementById("pfVideoHost").innerHTML = video
+    ? `<video src="${video.url}" controls playsinline></video>
+       <div style="margin-top:10px"><a class="btn sm" href="${video.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download video</a></div>`
+    : `<div class="vp" style="height:426px"><span class="ph">No video</span></div>`;
+}

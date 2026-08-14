@@ -1,0 +1,71 @@
+/**
+ * Platform errors (413, 503, gateway pages) come back as plain text, so reading
+ * the body as text first keeps the real reason instead of losing it to a parse
+ * failure. Vercel words an oversized upload as "The deployment is currently
+ * unavailable", which says nothing about size, hence the hint.
+ */
+async function parseJson(response) {
+  const text = await response.text();
+  let payload = null;
+  try {
+    payload = text ? JSON.parse(text) : null;
+  } catch {
+    payload = null;
+  }
+
+  if (!response.ok) {
+    const detail = payload?.message || payload?.error
+      || text.trim().split("\n").find(Boolean)
+      || `Request failed (${response.status})`;
+    const hint = !payload && (response.status === 503 || response.status === 413)
+      ? " (the upload was most likely too large — try smaller reference images)"
+      : "";
+    throw new Error(`${String(detail).slice(0, 180)}${hint}`);
+  }
+
+  return payload ?? {};
+}
+
+export async function getIntake() {
+  const response = await fetch("/api/intake");
+  return parseJson(response);
+}
+
+export async function getTalents() {
+  const response = await fetch("/api/talents");
+  const payload = await parseJson(response);
+  return payload.talents;
+}
+
+export async function getTalent(id) {
+  const response = await fetch(`/api/talents/${encodeURIComponent(id)}`);
+  const payload = await parseJson(response);
+  return payload.talent;
+}
+
+/** Submits the job and returns a pending talent; the render is watched by getTalentStatus. */
+export async function createTalent(body, signal) {
+  const response = await fetch("/api/talents", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  const payload = await parseJson(response);
+  return payload.talent;
+}
+
+export async function getTalentStatus(id) {
+  const response = await fetch(`/api/talents/${encodeURIComponent(id)}/status`);
+  return parseJson(response);
+}
+
+export async function deleteTalent(id) {
+  const response = await fetch(`/api/talents/${encodeURIComponent(id)}`, { method: "DELETE" });
+  return parseJson(response);
+}
+
+export async function cancelGeneration(requestId) {
+  const response = await fetch(`/api/generations/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
+  return parseJson(response);
+}

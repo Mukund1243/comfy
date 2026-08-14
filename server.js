@@ -1,5 +1,5 @@
 import http from "node:http";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -9,10 +9,23 @@ import {
   getWorkflowSummary,
   loadWorkflowGraph,
 } from "./lib/workflow.js";
+import { addTalent, deleteTalent, getTalent, listTalents, updateTalent } from "./lib/talentStore.js";
+import { del as blobDel, list as blobList, put } from "@vercel/blob";
+
+const useBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 
 const ROOT = resolve(".");
 const PUBLIC_DIR = join(ROOT, "public");
+const GENERATED_DIR = join(PUBLIC_DIR, "generated");
 const COMFYUI_ENV_PATH = resolve("C:/Users/Administrator/Documents/Comfyui/.env.local");
+
+const TALENT_ASSET_NODES = {
+  "209": { key: "characterDownload", base: "character-download" },
+  "89": { key: "editorial1", base: "editorial-1" },
+  "90": { key: "editorial2", base: "editorial-2" },
+  "91": { key: "editorial3", base: "editorial-3" },
+  "114": { key: "video", base: "video" },
+};
 
 const PORT = Number.parseInt(process.env.PORT ?? "3000", 10);
 const COMFYUI_ENDPOINT = process.env.COMFYUI_URL ?? "https://cloud.comfy.org";
@@ -27,6 +40,9 @@ const CONTENT_TYPES = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".ico": "image/x-icon",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
 };
 
 function loadDotEnv(filePath) {
@@ -68,7 +84,16 @@ async function readJsonBody(req) {
   const chunks = [];
   for await (const chunk of req) chunks.push(chunk);
   const raw = Buffer.concat(chunks).toString("utf8");
-  return raw ? JSON.parse(raw) : {};
+  if (!raw) return {};
+
+  try {
+    return JSON.parse(raw);
+  } catch {
+    // Surface something a user can act on instead of a raw parser message.
+    const error = new Error("Request body was not valid JSON.");
+    error.status = 400;
+    throw error;
+  }
 }
 
 async function serveStatic(res, pathname) {
@@ -117,28 +142,33 @@ const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 /**
  * Turns the base64 images from a JSON body into the { filename, type, buffer }
- * shape uploadImage already expects. Throws a user-facing message on bad input
+ * shape uploadImage expects. Images travel as JSON rather than multipart
+ * because Vercel rejects multipart bodies of real image data above ~1.2 MB,
+ * while a JSON body carries 4 MB. Throws a user-facing message on bad input
  * rather than letting a malformed upload reach Comfy Cloud.
  */
 function decodeImages(entries, label) {
   if (!Array.isArray(entries)) {
-    throw new Error(`Missing ${label} images.`);
+    const error = new Error(`Missing ${label} images.`);
+    error.status = 400;
+    throw error;
   }
 
   return entries.map((entry, index) => {
     const position = `${label} ${index + 1}`;
-    if (!entry || typeof entry.data !== "string" || !entry.data) {
-      throw new Error(`${position} is missing image data.`);
-    }
+    const fail = (message) => {
+      const error = new Error(message);
+      error.status = 400;
+      throw error;
+    };
 
-    const type = typeof entry.type === "string" && entry.type.startsWith("image/")
-      ? entry.type
-      : "image/jpeg";
+    if (!entry || typeof entry.data !== "string" || !entry.data) fail(`${position} is missing image data.`);
 
+    const type = typeof entry.type === "string" && entry.type.startsWith("image/") ? entry.type : "image/jpeg";
     const buffer = Buffer.from(entry.data, "base64");
-    if (!buffer.length) throw new Error(`${position} decoded to an empty image.`);
+    if (!buffer.length) fail(`${position} decoded to an empty image.`);
     if (buffer.length > MAX_IMAGE_BYTES) {
-      throw new Error(`${position} is larger than ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)} MB.`);
+      fail(`${position} is larger than ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)} MB.`);
     }
 
     const filename = typeof entry.name === "string" && entry.name.trim()
@@ -202,8 +232,8 @@ async function submitWorkflow(workflow, apiKey) {
 }
 
 // Comfy Cloud reports "success" on completion, not "completed" -- the value the
-// old websocket-fallback poller looked for, which is why it never resolved.
-// "lost" means the GPU server running the job died.
+// old poller looked for, which is why it never resolved. "lost" means the GPU
+// server running the job died.
 const DONE_STATES = new Set(["success", "completed"]);
 const FAILED_STATES = new Set(["failed", "error", "cancelled", "canceled", "lost", "timeout", "expired"]);
 
@@ -216,8 +246,8 @@ function normalizeState(status) {
 
 /**
  * Comfy Cloud packs a JSON blob into error_message. Any job carrying one is
- * dead regardless of the status string, so unknown terminal states (like
- * "lost") cannot strand the client in an endless poll.
+ * dead regardless of the status string, so unknown terminal states cannot
+ * strand the client in an endless poll.
  */
 function describeJobError(job) {
   const raw = job?.error_message;
@@ -231,33 +261,48 @@ function describeJobError(job) {
 }
 
 async function comfyGet(path, apiKey) {
-  const response = await fetch(`${COMFYUI_ENDPOINT}${path}`, {
-    headers: { "X-API-Key": apiKey },
-  });
+  const response = await fetch(`${COMFYUI_ENDPOINT}${path}`, { headers: { "X-API-Key": apiKey } });
   const body = await readResponse(response);
   if (!response.ok) throw new Error(`Comfy Cloud ${path} failed (${response.status}): ${body.slice(0, 200)}`);
   return body ? JSON.parse(body) : null;
 }
 
 /**
- * One non-blocking look at a job. collectAssets only reads static node fields
- * (class_type, filename_prefix, _meta.title), so the base graph is enough here.
+ * One non-blocking look at a job. Renders take 3-11 minutes, far past any
+ * serverless request limit, so nothing here ever waits on the render.
  */
 async function readJobState(promptId, apiKey) {
   const job = await comfyGet(`/api/job/${encodeURIComponent(promptId)}/status`, apiKey);
   const jobError = describeJobError(job);
   const state = jobError ? "failed" : normalizeState(job?.status);
 
-  if (state === "failed") {
-    return { state, status: job?.status, error: jobError || "Comfy Cloud job failed." };
-  }
-  if (state === "running") {
-    return { state, status: job?.status };
-  }
+  if (state === "failed") return { state, status: job?.status, error: jobError || "Comfy Cloud job failed." };
+  if (state === "running") return { state, status: job?.status };
 
   const history = await comfyGet(`/api/history_v2/${encodeURIComponent(promptId)}`, apiKey);
-  const outputs = history?.[promptId]?.outputs || {};
-  return { state, status: job?.status, outputs: collectAssets(workflowGraph, outputs), rawOutputs: outputs };
+  return { state, status: job?.status, outputs: history?.[promptId]?.outputs || {} };
+}
+
+async function interruptComfyJob(promptId, apiKey) {
+  const headers = { "X-API-Key": apiKey, "Content-Type": "application/json" };
+  try {
+    await fetch(`${COMFYUI_ENDPOINT}/api/interrupt`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ prompt_id: promptId }),
+    });
+  } catch {
+    // Best-effort: cloud endpoint may not support this, ignore failures.
+  }
+  try {
+    await fetch(`${COMFYUI_ENDPOINT}/api/queue`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ delete: [promptId] }),
+    });
+  } catch {
+    // Best-effort: cloud endpoint may not support this, ignore failures.
+  }
 }
 
 function delay(ms) {
@@ -309,6 +354,122 @@ function collectAssets(workflow, outputs) {
 
 function isVideoFile(filename = "") {
   return /\.(mp4|webm|mov|m4v|avi|mkv)$/i.test(filename);
+}
+
+/**
+ * Uploads the references and submits the workflow, then returns immediately.
+ * The render itself is watched by the client polling /api/talents/:id/status.
+ */
+async function submitComfyGeneration(apiKey, body) {
+  const references = decodeImages(body.referenceImages, "reference");
+  if (references.length !== REQUIRED_REFERENCES) {
+    const error = new Error(`Please upload exactly ${REQUIRED_REFERENCES} reference images.`);
+    error.status = 400;
+    throw error;
+  }
+
+  const uploadedRefs = [];
+  for (const file of references) {
+    uploadedRefs.push(await uploadImage(file, apiKey));
+  }
+
+  if (body.clientOutfitImage) {
+    const [outfit] = decodeImages([body.clientOutfitImage], "client outfit");
+    const uploadedOutfit = await uploadImage(outfit, apiKey);
+    body.clientOutfit = {
+      ...(body.clientOutfit || {}),
+      name: uploadedOutfit.filename,
+      uploaded: true,
+    };
+  }
+
+  const payload = buildComfyUIPayload(workflowGraph, body);
+  const workflow = JSON.parse(JSON.stringify(payload.workflow));
+  patchReferenceNodes(workflow, uploadedRefs);
+
+  const promptId = await submitWorkflow(workflow, apiKey);
+  return { body, payload, workflow, referenceFiles: references, promptId };
+}
+
+async function downloadComfyAsset(filename, subfolder, type, apiKey) {
+  const params = new URLSearchParams({ filename, subfolder: subfolder || "", type: type || "output" });
+  const response = await fetch(`${COMFYUI_ENDPOINT}/api/view?${params.toString()}`, {
+    headers: { "X-API-Key": apiKey },
+  });
+  if (!response.ok) throw new Error(`Failed to download asset ${filename}: ${response.status}`);
+  return Buffer.from(await response.arrayBuffer());
+}
+
+/**
+ * Stores one generated file and returns its public URL. Uses Vercel Blob when a
+ * token is present, since a serverless filesystem is read-only outside /tmp and
+ * resets between invocations; falls back to public/generated for local runs.
+ */
+async function storeTalentFile(talentId, filename, buffer, contentType) {
+  if (!useBlobStorage()) {
+    const talentDir = join(GENERATED_DIR, talentId);
+    await mkdir(talentDir, { recursive: true });
+    await writeFile(join(talentDir, filename), buffer);
+    return `/generated/${talentId}/${filename}`;
+  }
+
+  const blob = await put(`talents/${talentId}/${filename}`, buffer, {
+    access: "public",
+    contentType,
+    addRandomSuffix: false,
+    allowOverwrite: true,
+  });
+  return blob.url;
+}
+
+async function removeTalentFiles(talentId) {
+  if (!useBlobStorage()) {
+    await rm(join(GENERATED_DIR, talentId), { recursive: true, force: true });
+    return;
+  }
+  const { blobs } = await blobList({ prefix: `talents/${talentId}/` });
+  if (blobs.length) await blobDel(blobs.map((blob) => blob.url));
+}
+
+function contentTypeFor(filename, kind) {
+  return CONTENT_TYPES[extname(filename).toLowerCase()]
+    ?? (kind === "video" ? "video/mp4" : "image/png");
+}
+
+async function persistTalentAssets(talentId, assets, referenceFiles, apiKey) {
+  const assetMap = {};
+  for (const asset of assets) {
+    const mapping = TALENT_ASSET_NODES[String(asset.nodeId)];
+    if (!mapping) continue;
+
+    const query = new URL(asset.url, "http://internal").searchParams;
+    const buffer = await downloadComfyAsset(
+      query.get("filename"),
+      query.get("subfolder"),
+      query.get("type"),
+      apiKey,
+    );
+    const ext = extname(asset.filename) || (asset.kind === "video" ? ".mp4" : ".png");
+    const outFilename = `${mapping.base}${ext}`;
+    assetMap[mapping.key] = {
+      nodeId: asset.nodeId,
+      kind: asset.kind,
+      url: await storeTalentFile(talentId, outFilename, buffer, contentTypeFor(outFilename, asset.kind)),
+    };
+  }
+
+  const references = [];
+  for (let index = 0; index < referenceFiles.length; index += 1) {
+    const file = referenceFiles[index];
+    if (!file) continue;
+    const ext = extname(file.filename || "") || ".jpg";
+    const outFilename = `ref-${index + 1}${ext}`;
+    references.push({
+      url: await storeTalentFile(talentId, outFilename, file.buffer, file.type || contentTypeFor(outFilename)),
+    });
+  }
+
+  return { assetMap, references };
 }
 
 async function proxyComfyView(res, url) {
@@ -448,66 +609,25 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const body = normalizeBody(await readJsonBody(req));
-
-        // Images arrive base64 inside JSON: Vercel rejects multipart bodies of
-        // real image data above ~1 MB, while JSON carries 4 MB.
-        let references;
-        let clientOutfit = null;
-        try {
-          references = decodeImages(body.referenceImages, "reference");
-          if (body.clientOutfitImage) {
-            [clientOutfit] = decodeImages([body.clientOutfitImage], "client outfit");
-          }
-        } catch (error) {
-          sendJson(res, { error: error.message }, 400);
-          return;
-        }
-
-        if (references.length !== REQUIRED_REFERENCES) {
-          sendJson(res, { error: `Please upload exactly ${REQUIRED_REFERENCES} reference images.` }, 400);
-          return;
-        }
-
-        const uploadedRefs = [];
-        for (const file of references) {
-          uploadedRefs.push(await uploadImage(file, apiKey));
-        }
-
-        if (clientOutfit) {
-          const uploadedOutfit = await uploadImage(clientOutfit, apiKey);
-          body.clientOutfit = {
-            ...(body.clientOutfit || {}),
-            name: uploadedOutfit.filename,
-            uploaded: true,
-          };
-        }
-
-        const payload = buildComfyUIPayload(workflowGraph, body);
-        const workflow = JSON.parse(JSON.stringify(payload.workflow));
-        patchReferenceNodes(workflow, uploadedRefs);
-
-        // Submit and return immediately. Renders take 3-11 minutes, well past
-        // any serverless request limit, so the browser polls /api/workflow/status.
-        const promptId = await submitWorkflow(workflow, apiKey);
+        const result = await submitComfyGeneration(apiKey, normalizeBody(await readJsonBody(req)));
 
         sendJson(res, {
-          promptId,
-          mode: body.mode ?? "character-sheet",
-          activeNodeId: payload.activeNodeId,
-          activeNodeTitle: payload.activeNodeTitle,
-          selectedEditorialNodeId: payload.selectedEditorialNodeId,
+          promptId: result.promptId,
+          mode: result.body.mode ?? "character-sheet",
+          activeNodeId: result.payload.activeNodeId,
+          activeNodeTitle: result.payload.activeNodeTitle,
+          selectedEditorialNodeId: result.payload.selectedEditorialNodeId,
         });
       } catch (error) {
         sendJson(res, {
           error: "Workflow execution failed",
           message: error instanceof Error ? error.message : "Unknown error",
-        }, 400);
+        }, error.status || 400);
       }
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/api/workflow/status") {
+    if (req.method === "POST" && url.pathname === "/api/talents") {
       try {
         const apiKey = getApiKey();
         if (!apiKey) {
@@ -515,19 +635,156 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const promptId = url.searchParams.get("promptId");
-        if (!promptId) {
-          sendJson(res, { error: "Missing promptId." }, 400);
+        const body = normalizeBody(await readJsonBody(req));
+        const name = String(body.name || "").trim();
+        if (!name) {
+          sendJson(res, { error: "Talent name is required." }, 400);
           return;
         }
 
-        sendJson(res, await readJobState(promptId, apiKey));
+        // Submit only. The render runs for 3-11 minutes, so the request returns
+        // a pending talent and the client polls /api/talents/:id/status.
+        const result = await submitComfyGeneration(apiKey, body);
+        const talentId = randomUUID();
+
+        // References are stored now, while their bytes are still in hand; the
+        // finalize step runs in a later request that no longer has them.
+        const references = [];
+        for (let index = 0; index < result.referenceFiles.length; index += 1) {
+          const file = result.referenceFiles[index];
+          const ext = extname(file.filename || "") || ".jpg";
+          references.push({
+            url: await storeTalentFile(talentId, `ref-${index + 1}${ext}`, file.buffer, file.type),
+          });
+        }
+
+        const talent = await addTalent({
+          id: talentId,
+          name,
+          status: "pending",
+          wardrobe: result.payload.wardrobe,
+          clientOutfitUsed: result.payload.wardrobe?.source === "client",
+          promptId: result.promptId,
+          assets: {},
+          references,
+        });
+
+        sendJson(res, { talent });
+      } catch (error) {
+        sendJson(res, {
+          error: "Talent generation failed",
+          message: error instanceof Error ? error.message : "Unknown error",
+        }, error.status || 400);
+      }
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname.startsWith("/api/generations/") && url.pathname.endsWith("/cancel")) {
+      // Cancel by prompt id rather than an in-process AbortController: on
+      // serverless the cancel request rarely lands on the instance that started
+      // the job, so the only reliable handle is Comfy Cloud itself.
+      const id = url.pathname.slice("/api/generations/".length, -"/cancel".length);
+      const apiKey = getApiKey();
+      const talent = await getTalent(id);
+      const promptId = talent?.promptId || id;
+
+      if (apiKey) await interruptComfyJob(promptId, apiKey);
+      if (talent) await updateTalent(talent.id, { status: "cancelled" });
+
+      sendJson(res, { ok: true, promptId });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/talents") {
+      const talents = await listTalents();
+      sendJson(res, {
+        talents: talents.map((talent) => ({
+          id: talent.id,
+          name: talent.name,
+          createdAt: talent.createdAt,
+          wardrobe: talent.wardrobe,
+          coverUrl: talent.assets?.editorial1?.url ?? talent.assets?.characterDownload?.url ?? null,
+        })),
+      });
+      return;
+    }
+
+    // Poll target for an in-flight render. On success it stores the outputs and
+    // promotes the pending talent to ready, so the roster only ever shows
+    // finished work.
+    if (req.method === "GET" && url.pathname.startsWith("/api/talents/") && url.pathname.endsWith("/status")) {
+      try {
+        const apiKey = getApiKey();
+        if (!apiKey) {
+          sendJson(res, { error: "Missing COMFY_CLOUD_API_KEY in .env.local." }, 500);
+          return;
+        }
+
+        const id = url.pathname.slice("/api/talents/".length, -"/status".length);
+        const talent = await getTalent(id);
+        if (!talent) {
+          sendJson(res, { error: "Not found" }, 404);
+          return;
+        }
+        if (talent.status && talent.status !== "pending") {
+          sendJson(res, { state: talent.status === "ready" ? "success" : talent.status, talent });
+          return;
+        }
+
+        const job = await readJobState(talent.promptId, apiKey);
+        if (job.state === "failed") {
+          const updated = await updateTalent(id, { status: "failed", error: job.error });
+          sendJson(res, { state: "failed", error: job.error, talent: updated });
+          return;
+        }
+        if (job.state === "running") {
+          sendJson(res, { state: "running", status: job.status });
+          return;
+        }
+
+        const assets = collectAssets(workflowGraph, job.outputs);
+        const { assetMap } = await persistTalentAssets(id, assets, [], apiKey);
+
+        const requiredKeys = Object.values(TALENT_ASSET_NODES).map((mapping) => mapping.key);
+        const missing = requiredKeys.filter((key) => !assetMap[key]);
+        if (missing.length) {
+          const message = `Generation completed but missing expected outputs: ${missing.join(", ")}`;
+          const updated = await updateTalent(id, { status: "failed", error: message });
+          sendJson(res, { state: "failed", error: message, talent: updated });
+          return;
+        }
+
+        const updated = await updateTalent(id, { status: "ready", assets: assetMap });
+        sendJson(res, { state: "success", talent: updated });
       } catch (error) {
         sendJson(res, {
           error: "Status check failed",
           message: error instanceof Error ? error.message : "Unknown error",
         }, 502);
       }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/api/talents/")) {
+      const id = url.pathname.slice("/api/talents/".length);
+      const talent = await getTalent(id);
+      if (!talent) {
+        sendJson(res, { error: "Not found" }, 404);
+        return;
+      }
+      sendJson(res, { talent });
+      return;
+    }
+
+    if (req.method === "DELETE" && url.pathname.startsWith("/api/talents/")) {
+      const id = url.pathname.slice("/api/talents/".length);
+      const removed = await deleteTalent(id);
+      if (!removed) {
+        sendJson(res, { error: "Not found" }, 404);
+        return;
+      }
+      await removeTalentFiles(id);
+      sendJson(res, { ok: true });
       return;
     }
 
