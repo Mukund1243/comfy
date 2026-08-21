@@ -968,8 +968,11 @@ const server = http.createServer(async (req, res) => {
 
     sendJson(res, { error: "Method not allowed" }, 405);
   } catch (error) {
-    console.error(error);
-    sendJson(res, { error: error.message || "Unexpected server error" }, 500);
+    // Honour a status the thrower set (readJsonBody tags bad bodies 400) so a
+    // malformed request is not reported as a server fault.
+    const status = error.status ?? 500;
+    if (status >= 500) console.error(error);
+    sendJson(res, { error: error.message || "Unexpected server error" }, status);
   }
 });
 
