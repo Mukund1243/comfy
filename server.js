@@ -837,8 +837,11 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/talents") {
       const user = await requireAuth(req, res);
       if (!user) return;
-      await migrateOrphanedTalents();
-      const talents = await listTalents();
+      let talents = await listTalents();
+      // Unowned talents are the cheap signal that adoption still has work to do.
+      if (talents.some((talent) => !talent.ownerId)) {
+        if (await adoptOrphanedTalents(talents)) talents = await listTalents();
+      }
       const visible = talents.filter((talent) => talent.ownerId === user.id);
       sendJson(res, {
         talents: visible.map((talent) => ({
@@ -984,35 +987,28 @@ const server = http.createServer(async (req, res) => {
  * A talent pointing at an account that no longer exists counts as orphaned too,
  * otherwise deleting an account would strand its twins where nobody can see them.
  */
-let orphanMigrationDone = false;
-let orphanMigrationInFlight = null;
-async function migrateOrphanedTalents() {
-  if (orphanMigrationDone) return;
+/**
+ * Adopts talents that no account can see into the earliest account: those left
+ * over from before login existed, and any whose owner no longer exists.
+ *
+ * Deliberately not memoised. An instance-level "already done" flag looked like
+ * a cheap win but meant a warm instance would skip adoption forever, so a twin
+ * orphaned after that instance's first check stayed invisible to everyone. The
+ * caller passes the roster it has already loaded and only calls this when a
+ * talent is actually unowned, so the steady state costs nothing extra.
+ */
+async function adoptOrphanedTalents(talents) {
+  const users = await listUsers();
+  if (!users.length) return false;
 
-  // Only a run that had an account to adopt into counts as done. Memoising the
-  // "no users yet" case would let a warm instance skip the migration forever,
-  // so the very first account would see an empty roster.
-  orphanMigrationInFlight ??= (async () => {
-    const users = await listUsers();
-    if (!users.length) return false;
-    const known = new Set(users.map((user) => user.id));
-    const earliestUser = users[0];
-    const talents = await listTalents();
-    for (const talent of talents.filter((item) => !known.has(item.ownerId))) {
-      await updateTalentOwner(talent.id, earliestUser.id);
-    }
-    return true;
-  })();
+  const known = new Set(users.map((user) => user.id));
+  const earliestUser = users[0];
+  const orphans = talents.filter((talent) => !known.has(talent.ownerId));
+  if (!orphans.length) return false;
 
-  try {
-    orphanMigrationDone = await orphanMigrationInFlight;
-  } catch (error) {
-    console.error("Orphan migration failed:", error);
-  } finally {
-    orphanMigrationInFlight = null;
-  }
+  for (const talent of orphans) await updateTalentOwner(talent.id, earliestUser.id);
+  return true;
 }
-
 assertStorageConfigured();
 
 server.listen(PORT, () => {
