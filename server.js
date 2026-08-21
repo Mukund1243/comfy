@@ -984,22 +984,33 @@ const server = http.createServer(async (req, res) => {
  * A talent pointing at an account that no longer exists counts as orphaned too,
  * otherwise deleting an account would strand its twins where nobody can see them.
  */
-let orphanMigration = null;
-function migrateOrphanedTalents() {
-  orphanMigration ??= (async () => {
+let orphanMigrationDone = false;
+let orphanMigrationInFlight = null;
+async function migrateOrphanedTalents() {
+  if (orphanMigrationDone) return;
+
+  // Only a run that had an account to adopt into counts as done. Memoising the
+  // "no users yet" case would let a warm instance skip the migration forever,
+  // so the very first account would see an empty roster.
+  orphanMigrationInFlight ??= (async () => {
     const users = await listUsers();
-    if (!users.length) return;
+    if (!users.length) return false;
     const known = new Set(users.map((user) => user.id));
     const earliestUser = users[0];
     const talents = await listTalents();
     for (const talent of talents.filter((item) => !known.has(item.ownerId))) {
       await updateTalentOwner(talent.id, earliestUser.id);
     }
-  })().catch((error) => {
-    orphanMigration = null; // let a later request retry
+    return true;
+  })();
+
+  try {
+    orphanMigrationDone = await orphanMigrationInFlight;
+  } catch (error) {
     console.error("Orphan migration failed:", error);
-  });
-  return orphanMigration;
+  } finally {
+    orphanMigrationInFlight = null;
+  }
 }
 
 assertStorageConfigured();
