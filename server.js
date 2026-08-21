@@ -980,15 +980,19 @@ const server = http.createServer(async (req, res) => {
  * Adopts pre-auth talents into the earliest account. Runs lazily on the first
  * roster read rather than at boot: on serverless every cold start would
  * otherwise pay for a full talent listing plus writes.
+ *
+ * A talent pointing at an account that no longer exists counts as orphaned too,
+ * otherwise deleting an account would strand its twins where nobody can see them.
  */
 let orphanMigration = null;
 function migrateOrphanedTalents() {
   orphanMigration ??= (async () => {
     const users = await listUsers();
     if (!users.length) return;
+    const known = new Set(users.map((user) => user.id));
     const earliestUser = users[0];
     const talents = await listTalents();
-    for (const talent of talents.filter((item) => !item.ownerId)) {
+    for (const talent of talents.filter((item) => !known.has(item.ownerId))) {
       await updateTalentOwner(talent.id, earliestUser.id);
     }
   })().catch((error) => {
