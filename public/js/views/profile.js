@@ -64,7 +64,7 @@ function outputCard(label, asset) {
         <span class="tag pill iris" style="font-size:11px;padding:3px 9px">${escapeHtml(label)}</span>
         <img src="${asset.url}" alt="${escapeHtml(label)}">
       </div>
-      <div style="margin-top:10px"><a class="btn sm" href="${asset.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download</a></div>
+      <div style="margin-top:10px"><a class="btn sm" href="${asset.downloadUrl ?? asset.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download</a></div>
     </div>
   `;
 }
@@ -112,6 +112,6 @@ export async function renderProfile(id) {
   const video = talent.assets?.video;
   document.getElementById("pfVideoHost").innerHTML = video
     ? `<video src="${video.url}" controls playsinline></video>
-       <div style="margin-top:10px"><a class="btn sm" href="${video.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download video</a></div>`
+       <div style="margin-top:10px"><a class="btn sm" href="${video.downloadUrl ?? video.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download video</a></div>`
     : `<div class="vp" style="height:426px"><span class="ph">No video</span></div>`;
 }

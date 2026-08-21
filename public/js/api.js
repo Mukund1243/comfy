@@ -69,3 +69,44 @@ export async function cancelGeneration(requestId) {
   const response = await fetch(`/api/generations/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
   return parseJson(response);
 }
+
+export async function getMe() {
+  const response = await fetch("/api/auth/me");
+  const payload = await parseJson(response);
+  return payload.user;
+}
+
+export async function signup(email, password) {
+  const response = await fetch("/api/auth/signup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const payload = await parseJson(response);
+  return payload.user;
+}
+
+export async function login(email, password) {
+  const response = await fetch("/api/auth/login", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  const payload = await parseJson(response);
+  return payload.user;
+}
+
+export async function logout() {
+  const response = await fetch("/api/auth/logout", { method: "POST" });
+  return parseJson(response);
+}
+
+export async function updateApiKey(apiKey) {
+  const response = await fetch("/api/account/api-key", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ apiKey }),
+  });
+  const payload = await parseJson(response);
+  return payload.user;
+}

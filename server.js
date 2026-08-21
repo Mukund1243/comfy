@@ -1,6 +1,6 @@
 import http from "node:http";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { extname, join, resolve } from "node:path";
+import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 
@@ -9,10 +9,40 @@ import {
   getWorkflowSummary,
   loadWorkflowGraph,
 } from "./lib/workflow.js";
-import { addTalent, deleteTalent, getTalent, listTalents, updateTalent } from "./lib/talentStore.js";
+import {
+  addTalent,
+  deleteTalent,
+  getTalent,
+  listTalents,
+  updateTalent,
+  updateTalentOwner,
+} from "./lib/talentStore.js";
 import { del as blobDel, list as blobList, put } from "@vercel/blob";
+import {
+  createSessionCookie,
+  clearSessionCookie,
+  getSessionUserId,
+  verifyPassword,
+} from "./lib/auth.js";
+import {
+  createUser,
+  getUserByEmail,
+  getUserById,
+  listUsers,
+  updateApiKey,
+} from "./lib/userStore.js";
+import { isEncryptionConfigured } from "./lib/secretBox.js";
 
 const useBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+
+// Fail at boot rather than at the first signup: without this key user records
+// cannot be sealed, and the failure would otherwise surface as a generic
+// "Signup failed" long after deploy.
+function assertStorageConfigured() {
+  if (useBlobStorage() && !isEncryptionConfigured()) {
+    throw new Error("USER_ENCRYPTION_KEY must be set when BLOB_READ_WRITE_TOKEN is present.");
+  }
+}
 
 const ROOT = resolve(".");
 const PUBLIC_DIR = join(ROOT, "public");
@@ -76,8 +106,36 @@ function send(res, statusCode, payload, headers = {}) {
   res.end(body);
 }
 
-function sendJson(res, data, status = 200) {
-  send(res, status, data);
+function sendJson(res, data, status = 200, headers = {}) {
+  send(res, status, data, headers);
+}
+
+function publicUser(user) {
+  return {
+    id: user.id,
+    email: user.email,
+    hasApiKey: Boolean(user.comfyApiKey),
+  };
+}
+
+async function getOptionalUser(req) {
+  const uid = getSessionUserId(req);
+  if (!uid) return null;
+  return await getUserById(uid);
+}
+
+async function requireAuth(req, res) {
+  const uid = getSessionUserId(req);
+  if (!uid) {
+    sendJson(res, { error: "Authentication required" }, 401);
+    return null;
+  }
+  const user = await getUserById(uid);
+  if (!user) {
+    sendJson(res, { error: "Authentication required" }, 401);
+    return null;
+  }
+  return user;
 }
 
 async function readJsonBody(req) {
@@ -106,10 +164,14 @@ async function serveStatic(res, pathname) {
 
   try {
     const data = await readFile(filePath);
-    res.writeHead(200, {
+    const headers = {
       "Content-Type": CONTENT_TYPES[extname(filePath)] ?? "application/octet-stream",
       "Cache-Control": "no-store",
-    });
+    };
+    if (safeName.startsWith("/generated/")) {
+      headers["Content-Disposition"] = `attachment; filename="${basename(filePath)}"`;
+    }
+    res.writeHead(200, headers);
     res.end(data);
   } catch {
     sendJson(res, { error: "Not found" }, 404);
@@ -401,16 +463,21 @@ async function downloadComfyAsset(filename, subfolder, type, apiKey) {
 }
 
 /**
- * Stores one generated file and returns its public URL. Uses Vercel Blob when a
- * token is present, since a serverless filesystem is read-only outside /tmp and
- * resets between invocations; falls back to public/generated for local runs.
+ * Stores one generated file and returns { url, downloadUrl }. Uses Vercel Blob
+ * when a token is present, since a serverless filesystem is read-only outside
+ * /tmp and resets between invocations; falls back to public/generated locally.
+ *
+ * downloadUrl is kept separate because <a download> is ignored for cross-origin
+ * hrefs, so a Blob-hosted asset would open in a tab instead of saving. Blob's
+ * downloadUrl sets Content-Disposition: attachment and forces a real download.
  */
 async function storeTalentFile(talentId, filename, buffer, contentType) {
   if (!useBlobStorage()) {
     const talentDir = join(GENERATED_DIR, talentId);
     await mkdir(talentDir, { recursive: true });
     await writeFile(join(talentDir, filename), buffer);
-    return `/generated/${talentId}/${filename}`;
+    const localUrl = `/generated/${talentId}/${filename}`;
+    return { url: localUrl, downloadUrl: localUrl };
   }
 
   const blob = await put(`talents/${talentId}/${filename}`, buffer, {
@@ -419,7 +486,7 @@ async function storeTalentFile(talentId, filename, buffer, contentType) {
     addRandomSuffix: false,
     allowOverwrite: true,
   });
-  return blob.url;
+  return { url: blob.url, downloadUrl: blob.downloadUrl };
 }
 
 async function removeTalentFiles(talentId) {
@@ -451,10 +518,12 @@ async function persistTalentAssets(talentId, assets, referenceFiles, apiKey) {
     );
     const ext = extname(asset.filename) || (asset.kind === "video" ? ".mp4" : ".png");
     const outFilename = `${mapping.base}${ext}`;
+    const stored = await storeTalentFile(talentId, outFilename, buffer, contentTypeFor(outFilename, asset.kind));
     assetMap[mapping.key] = {
       nodeId: asset.nodeId,
       kind: asset.kind,
-      url: await storeTalentFile(talentId, outFilename, buffer, contentTypeFor(outFilename, asset.kind)),
+      url: stored.url,
+      downloadUrl: stored.downloadUrl,
     };
   }
 
@@ -464,18 +533,16 @@ async function persistTalentAssets(talentId, assets, referenceFiles, apiKey) {
     if (!file) continue;
     const ext = extname(file.filename || "") || ".jpg";
     const outFilename = `ref-${index + 1}${ext}`;
-    references.push({
-      url: await storeTalentFile(talentId, outFilename, file.buffer, file.type || contentTypeFor(outFilename)),
-    });
+    const storedRef = await storeTalentFile(talentId, outFilename, file.buffer, file.type || contentTypeFor(outFilename));
+    references.push({ url: storedRef.url });
   }
 
   return { assetMap, references };
 }
 
-async function proxyComfyView(res, url) {
-  const apiKey = getApiKey();
+async function proxyComfyView(res, url, apiKey) {
   if (!apiKey) {
-    sendJson(res, { error: "Missing COMFY_CLOUD_API_KEY." }, 500);
+    sendJson(res, { error: "Set your ComfyUI Cloud API key first." }, 400);
     return;
   }
 
@@ -492,10 +559,6 @@ async function proxyComfyView(res, url) {
 
   res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
   res.end(Buffer.from(await response.arrayBuffer()));
-}
-
-function getApiKey() {
-  return process.env.COMFY_CLOUD_API_KEY || "";
 }
 
 const workflowGraph = loadWorkflowGraph();
@@ -549,28 +612,94 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/auth/signup") {
+      try {
+        const body = await readJsonBody(req);
+        const email = (body.email || "").trim();
+        const password = body.password || "";
+        if (!email || !email.includes("@")) {
+          sendJson(res, { error: "Valid email is required." }, 400);
+          return;
+        }
+        if (password.length < 8) {
+          sendJson(res, { error: "Password must be at least 8 characters." }, 400);
+          return;
+        }
+        const user = await createUser({ email, password });
+        const cookie = createSessionCookie(req, user.id);
+        sendJson(res, { user: publicUser(user) }, 200, { "Set-Cookie": cookie });
+      } catch (error) {
+        if (error.message === "EMAIL_TAKEN") {
+          sendJson(res, { error: "An account with that email already exists." }, 409);
+          return;
+        }
+        sendJson(res, { error: "Signup failed" }, 400);
+      }
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/auth/login") {
+      const body = await readJsonBody(req);
+      const email = (body.email || "").trim();
+      const password = body.password || "";
+      const user = await getUserByEmail(email);
+      if (!user || !verifyPassword(password, user.passwordHash)) {
+        sendJson(res, { error: "Invalid email or password." }, 401);
+        return;
+      }
+      const cookie = createSessionCookie(req, user.id);
+      sendJson(res, { user: publicUser(user) }, 200, { "Set-Cookie": cookie });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname === "/api/auth/logout") {
+      const cookie = clearSessionCookie(req);
+      sendJson(res, { ok: true }, 200, { "Set-Cookie": cookie });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/api/auth/me") {
+      const user = await getOptionalUser(req);
+      sendJson(res, { user: user ? publicUser(user) : null });
+      return;
+    }
+
+    if (req.method === "PUT" && url.pathname === "/api/account/api-key") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const body = await readJsonBody(req);
+      const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+      const updated = await updateApiKey(user.id, apiKey);
+      sendJson(res, { user: publicUser(updated) });
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/api/workflow") {
+      const user = await getOptionalUser(req);
       sendJson(res, {
         summary: workflowSummary,
         workflow: workflowGraph,
         wardrobeGroups,
-        hasApiKey: Boolean(getApiKey()),
+        hasApiKey: Boolean(user?.comfyApiKey),
         comfyuiEndpoint: COMFYUI_ENDPOINT,
       });
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/api/intake") {
+      const user = await getOptionalUser(req);
       sendJson(res, {
         workflow: workflowSummary,
         wardrobeGroups,
-        hasApiKey: Boolean(getApiKey()),
+        hasApiKey: Boolean(user?.comfyApiKey),
         comfyuiEndpoint: COMFYUI_ENDPOINT,
       });
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/api/workflow/render") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       try {
         const body = normalizeBody(await readJsonBody(req));
         const payload = buildComfyUIPayload(workflowGraph, body);
@@ -583,7 +712,7 @@ const server = http.createServer(async (req, res) => {
             wardrobe: body.wardrobe ?? null,
             clientOutfit: body.clientOutfit ?? null,
           },
-          hasApiKey: Boolean(getApiKey()),
+          hasApiKey: Boolean(user.comfyApiKey),
           activeNodeId: payload.activeNodeId,
           activeNodeTitle: payload.activeNodeTitle,
           comfyuiEndpoint: COMFYUI_ENDPOINT,
@@ -602,14 +731,18 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/workflow/run") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       try {
-        const apiKey = getApiKey();
-        if (!apiKey) {
-          sendJson(res, { error: "Missing COMFY_CLOUD_API_KEY in .env.local." }, 500);
+        if (!user.comfyApiKey) {
+          sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
           return;
         }
 
-        const result = await submitComfyGeneration(apiKey, normalizeBody(await readJsonBody(req)));
+        const result = await submitComfyGeneration(
+          user.comfyApiKey,
+          normalizeBody(await readJsonBody(req)),
+        );
 
         sendJson(res, {
           promptId: result.promptId,
@@ -628,12 +761,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && url.pathname === "/api/talents") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       try {
-        const apiKey = getApiKey();
-        if (!apiKey) {
-          sendJson(res, { error: "Missing COMFY_CLOUD_API_KEY in .env.local." }, 500);
+        if (!user.comfyApiKey) {
+          sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
           return;
         }
+        const apiKey = user.comfyApiKey;
 
         const body = normalizeBody(await readJsonBody(req));
         const name = String(body.name || "").trim();
@@ -653,13 +788,13 @@ const server = http.createServer(async (req, res) => {
         for (let index = 0; index < result.referenceFiles.length; index += 1) {
           const file = result.referenceFiles[index];
           const ext = extname(file.filename || "") || ".jpg";
-          references.push({
-            url: await storeTalentFile(talentId, `ref-${index + 1}${ext}`, file.buffer, file.type),
-          });
+          const storedRef = await storeTalentFile(talentId, `ref-${index + 1}${ext}`, file.buffer, file.type);
+          references.push({ url: storedRef.url });
         }
 
         const talent = await addTalent({
           id: talentId,
+          ownerId: user.id,
           name,
           status: "pending",
           wardrobe: result.payload.wardrobe,
@@ -683,22 +818,30 @@ const server = http.createServer(async (req, res) => {
       // Cancel by prompt id rather than an in-process AbortController: on
       // serverless the cancel request rarely lands on the instance that started
       // the job, so the only reliable handle is Comfy Cloud itself.
+      const user = await requireAuth(req, res);
+      if (!user) return;
       const id = url.pathname.slice("/api/generations/".length, -"/cancel".length);
-      const apiKey = getApiKey();
       const talent = await getTalent(id);
-      const promptId = talent?.promptId || id;
+      if (!talent || talent.ownerId !== user.id) {
+        sendJson(res, { ok: false, message: "No active generation found (it may have already finished)." }, 404);
+        return;
+      }
 
-      if (apiKey) await interruptComfyJob(promptId, apiKey);
-      if (talent) await updateTalent(talent.id, { status: "cancelled" });
+      if (user.comfyApiKey) await interruptComfyJob(talent.promptId || id, user.comfyApiKey);
+      await updateTalent(talent.id, { status: "cancelled" });
 
-      sendJson(res, { ok: true, promptId });
+      sendJson(res, { ok: true, promptId: talent.promptId || id });
       return;
     }
 
     if (req.method === "GET" && url.pathname === "/api/talents") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      await migrateOrphanedTalents();
       const talents = await listTalents();
+      const visible = talents.filter((talent) => talent.ownerId === user.id);
       sendJson(res, {
-        talents: talents.map((talent) => ({
+        talents: visible.map((talent) => ({
           id: talent.id,
           name: talent.name,
           createdAt: talent.createdAt,
@@ -713,17 +856,18 @@ const server = http.createServer(async (req, res) => {
     // promotes the pending talent to ready, so the roster only ever shows
     // finished work.
     if (req.method === "GET" && url.pathname.startsWith("/api/talents/") && url.pathname.endsWith("/status")) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       try {
-        const apiKey = getApiKey();
-        if (!apiKey) {
-          sendJson(res, { error: "Missing COMFY_CLOUD_API_KEY in .env.local." }, 500);
-          return;
-        }
-
         const id = url.pathname.slice("/api/talents/".length, -"/status".length);
         const talent = await getTalent(id);
-        if (!talent) {
+        if (!talent || talent.ownerId !== user.id) {
           sendJson(res, { error: "Not found" }, 404);
+          return;
+        }
+        const apiKey = user.comfyApiKey;
+        if (!apiKey) {
+          sendJson(res, { error: "Set your ComfyUI Cloud API key to check generation status." }, 400);
           return;
         }
         if (talent.status && talent.status !== "pending") {
@@ -766,9 +910,11 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname.startsWith("/api/talents/")) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       const id = url.pathname.slice("/api/talents/".length);
       const talent = await getTalent(id);
-      if (!talent) {
+      if (!talent || talent.ownerId !== user.id) {
         sendJson(res, { error: "Not found" }, 404);
         return;
       }
@@ -777,7 +923,14 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "DELETE" && url.pathname.startsWith("/api/talents/")) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       const id = url.pathname.slice("/api/talents/".length);
+      const talent = await getTalent(id);
+      if (!talent || talent.ownerId !== user.id) {
+        sendJson(res, { error: "Not found" }, 404);
+        return;
+      }
       const removed = await deleteTalent(id);
       if (!removed) {
         sendJson(res, { error: "Not found" }, 404);
@@ -789,7 +942,22 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && url.pathname === "/api/view") {
-      await proxyComfyView(res, url);
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      await proxyComfyView(res, url, user.comfyApiKey);
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname.startsWith("/generated/")) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const talentId = url.pathname.slice("/generated/".length).split("/")[0];
+      const talent = await getTalent(talentId);
+      if (!talent || talent.ownerId !== user.id) {
+        sendJson(res, { error: "Not found" }, 404);
+        return;
+      }
+      await serveStatic(res, url.pathname);
       return;
     }
 
@@ -804,6 +972,30 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, { error: error.message || "Unexpected server error" }, 500);
   }
 });
+
+/**
+ * Adopts pre-auth talents into the earliest account. Runs lazily on the first
+ * roster read rather than at boot: on serverless every cold start would
+ * otherwise pay for a full talent listing plus writes.
+ */
+let orphanMigration = null;
+function migrateOrphanedTalents() {
+  orphanMigration ??= (async () => {
+    const users = await listUsers();
+    if (!users.length) return;
+    const earliestUser = users[0];
+    const talents = await listTalents();
+    for (const talent of talents.filter((item) => !item.ownerId)) {
+      await updateTalentOwner(talent.id, earliestUser.id);
+    }
+  })().catch((error) => {
+    orphanMigration = null; // let a later request retry
+    console.error("Orphan migration failed:", error);
+  });
+  return orphanMigration;
+}
+
+assertStorageConfigured();
 
 server.listen(PORT, () => {
   console.log(`ComfyUI workflow studio running on http://localhost:${PORT}`);

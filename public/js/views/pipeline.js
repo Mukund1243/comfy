@@ -1,8 +1,8 @@
-import { getIntake, createTalent, cancelGeneration, getTalentStatus } from "../api.js";
-import { encodeForUpload } from "../uploads.js";
+import { getIntake } from "../api.js";
 import { createWardrobeController } from "../wardrobe.js";
 import { escapeHtml, formatFileSize, showToast } from "../util.js";
 import { goToTalent } from "../router.js";
+import { enqueueGeneration, cancelQueuedJob, getJob, onQueueChange } from "../queue.js";
 
 const REF_META = [
   { title: "Reference 1", subtitle: "Primary face" },
@@ -21,8 +21,6 @@ const OUTPUT_ORDER = [
 const NAMES = ["Name & assets", "Wardrobe selection", "Generate & review"];
 const VERBS = ["Select wardrobe", "Review & generate"];
 const TOTAL = 3;
-const POLL_INTERVAL_MS = 5000;
-const MAX_WAIT_MS = 20 * 60 * 1000;
 
 let els = null;
 let fileInputs = [];
@@ -30,11 +28,12 @@ let cur = 0;
 let references = [null, null, null, null];
 let wardrobeController = null;
 let intakeLoaded = false;
-let generating = false;
-let savedTalentId = null;
-let abortController = null;
-let currentRequestId = null;
-let cancelling = false;
+
+let currentJobId = null;
+let currentJobStatus = null;
+let currentJobTalent = null;
+let currentJobError = null;
+let cancelRequested = false;
 
 function q(id) {
   return document.getElementById(id);
@@ -92,6 +91,14 @@ function bindOnce() {
     if (els.overlay.hidden) return;
     if (event.key === "Escape") closePipeline();
   });
+
+  onQueueChange(() => {
+    syncCurrentJob();
+    if (!els.overlay.hidden) {
+      updateGenStatus();
+      render();
+    }
+  });
 }
 
 function syncRef(index, file) {
@@ -130,6 +137,10 @@ async function ensureIntake() {
   intakeLoaded = true;
 }
 
+function inProgress() {
+  return currentJobStatus === "queued" || currentJobStatus === "generating";
+}
+
 function render() {
   els.panels.forEach((panel, i) => {
     const was = panel.classList.contains("active");
@@ -149,20 +160,26 @@ function render() {
   });
   els.crumb.textContent = NAMES[cur];
   els.count.textContent = `Stage ${cur + 1} / ${TOTAL}`;
-  els.backBtn.disabled = cur === 0 || generating;
-  els.cancelBtn.hidden = !generating;
-  els.cancelBtn.disabled = cancelling;
-  els.cancelBtn.textContent = cancelling ? "Cancelling..." : "Cancel generate";
-  els.closeBtn.disabled = generating;
+  els.backBtn.disabled = cur === 0 || inProgress();
+  els.cancelBtn.hidden = !inProgress();
+  els.cancelBtn.disabled = cancelRequested;
+  els.cancelBtn.textContent = cancelRequested
+    ? "Cancelling..."
+    : currentJobStatus === "queued"
+      ? "Cancel (remove from queue)"
+      : "Cancel generate";
+  els.closeBtn.disabled = false;
 
   const last = cur === TOTAL - 1;
   if (last) {
-    if (savedTalentId) {
+    if (currentJobStatus === "done" && currentJobTalent) {
       els.primaryBtn.innerHTML = `<svg class="ic"><use href="#i-check"/></svg> View twin`;
       els.primaryBtn.disabled = false;
     } else {
-      els.primaryBtn.textContent = generating ? "Generating..." : "Generate twin";
-      els.primaryBtn.disabled = generating;
+      els.primaryBtn.textContent = inProgress()
+        ? currentJobStatus === "queued" ? "Queued..." : "Generating..."
+        : "Generate twin";
+      els.primaryBtn.disabled = inProgress();
     }
   } else {
     els.primaryBtn.innerHTML = `${VERBS[cur]} <svg class="ic"><use href="#i-right"/></svg>`;
@@ -196,102 +213,68 @@ async function onPrimary() {
     go(cur + 1);
     return;
   }
-  if (savedTalentId) {
-    const id = savedTalentId;
+  if (currentJobStatus === "done" && currentJobTalent) {
+    const id = currentJobTalent.id;
     closePipeline();
     goToTalent(id);
     return;
   }
-  await runGeneration();
+  if (!inProgress()) startGeneration();
 }
 
-async function runGeneration() {
-  generating = true;
-  cancelling = false;
-  savedTalentId = null;
-  currentRequestId = crypto.randomUUID();
-  abortController = new AbortController();
+function syncCurrentJob() {
+  if (!currentJobId) return;
+  const job = getJob(currentJobId);
+  if (!job) return;
+  currentJobStatus = job.status;
+  if (job.talent) currentJobTalent = job.talent;
+  if (job.errorMessage) currentJobError = job.errorMessage;
+}
+
+function startGeneration() {
+  const name = els.twinName.value.trim();
+  // Raw Files, not encoded bytes: the queue downscales and base64-encodes when
+  // the job actually starts, so queued jobs don't hold megabytes of strings.
+  const payload = {
+    name,
+    mode: "character-sheet",
+    wardrobe: wardrobeController.getPayload(),
+    selectedEditorialNodeId: "editorial-1",
+    referenceFiles: references.slice(0, 4).map((ref) => ref.file),
+    clientOutfitFile: wardrobeController.getClientOutfitFile(),
+  };
+
+  cancelRequested = false;
+  currentJobTalent = null;
+  currentJobError = null;
   els.genResults.hidden = true;
   els.genResults.innerHTML = "";
   els.genVideoHost.innerHTML = "";
-  els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Generating character download, editorials, and video — this can take a few minutes...</div>`;
+
+  currentJobId = enqueueGeneration(name, payload);
+  currentJobStatus = "queued";
+  syncCurrentJob();
+  updateGenStatus();
   render();
-
-  try {
-    const clientFile = wardrobeController.getClientOutfitFile();
-    const sourceFiles = references.slice(0, 4).map((ref) => ref.file);
-    if (clientFile) sourceFiles.push(clientFile);
-
-    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Preparing images...</div>`;
-    const encoded = await encodeForUpload(sourceFiles);
-
-    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Submitting to Comfy Cloud...</div>`;
-    const pending = await createTalent({
-      requestId: currentRequestId,
-      name: els.twinName.value.trim(),
-      mode: "character-sheet",
-      wardrobe: wardrobeController.getPayload(),
-      selectedEditorialNodeId: "editorial-1",
-      referenceImages: encoded.slice(0, 4),
-      clientOutfitImage: clientFile ? encoded[4] : null,
-    }, abortController.signal);
-
-    savedTalentId = pending.id;
-    currentRequestId = pending.id;
-
-    const talent = await waitForTalent(pending.id);
-    els.genStatus.innerHTML = `<div class="review-note"><svg class="ic" style="color:var(--mint);width:16px;height:16px"><use href="#i-check"/></svg> Saved to your library as "${escapeHtml(talent.name)}".</div>`;
-    renderReview(talent);
-    showToast("New twin generated and saved to the library.");
-  } catch (error) {
-    const cancelled = error?.name === "AbortError";
-    els.genStatus.innerHTML = cancelled
-      ? `<div class="review-note">Generation cancelled.</div>`
-      : `<div class="review-note" style="border-color:#e0607a;color:#e0607a">${escapeHtml(error.message)}</div>`;
-    if (!cancelled) showToast(error.message, true);
-  } finally {
-    generating = false;
-    cancelling = false;
-    abortController = null;
-    currentRequestId = null;
-    render();
-  }
 }
 
-/**
- * The render runs for 3-11 minutes, far past any serverless request limit, so
- * the wait lives in the browser rather than in a held-open request.
- */
-async function waitForTalent(talentId) {
-  const startedAt = Date.now();
-
-  while (Date.now() - startedAt < MAX_WAIT_MS) {
-    if (cancelling) throw Object.assign(new Error("Generation cancelled."), { name: "AbortError" });
-
-    const status = await getTalentStatus(talentId);
-    if (status.state === "success") return status.talent;
-    if (status.state === "failed") throw new Error(status.error || "Generation failed.");
-    if (status.state === "cancelled") throw Object.assign(new Error("Generation cancelled."), { name: "AbortError" });
-
-    const seconds = Math.floor((Date.now() - startedAt) / 1000);
-    const clock = `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
-    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Rendering on Comfy Cloud — ${clock} elapsed. Typical runs take 3–11 minutes.</div>`;
-
-    await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
-  }
-
-  throw new Error("Timed out after 20 minutes. The job may still finish in Comfy Cloud.");
+function onCancel() {
+  if (!currentJobId || !inProgress()) return;
+  cancelRequested = true;
+  render();
+  cancelQueuedJob(currentJobId);
 }
 
-async function onCancel() {
-  if (!generating || cancelling || !currentRequestId) return;
-  cancelling = true;
-  render();
-  if (abortController) abortController.abort();
-  try {
-    await cancelGeneration(currentRequestId);
-  } catch {
-    // Ignore — the generation may have already finished server-side.
+function updateGenStatus() {
+  if (currentJobStatus === "queued") {
+    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Queued — another twin is generating first. This one starts automatically.</div>`;
+  } else if (currentJobStatus === "generating") {
+    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Generating character download, editorials, and video — this can take a few minutes. You can close this and start another twin; this one keeps going in the background.</div>`;
+  } else if (currentJobStatus === "done" && currentJobTalent) {
+    els.genStatus.innerHTML = `<div class="review-note"><svg class="ic" style="color:var(--mint);width:16px;height:16px"><use href="#i-check"/></svg> Saved to your library as "${escapeHtml(currentJobTalent.name)}".</div>`;
+    renderReview(currentJobTalent);
+  } else if (currentJobStatus === "error") {
+    els.genStatus.innerHTML = `<div class="review-note" style="border-color:#e0607a;color:#e0607a">${escapeHtml(currentJobError || "Generation failed.")}</div>`;
   }
 }
 
@@ -306,7 +289,7 @@ function renderReview(talent) {
           <span class="tag pill iris" style="font-size:11px;padding:3px 9px">${escapeHtml(label)}</span>
           <img src="${asset.url}" alt="${escapeHtml(label)}">
         </div>
-        <div style="margin-top:10px"><a class="btn sm" href="${asset.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download</a></div>
+        <div style="margin-top:10px"><a class="btn sm" href="${asset.downloadUrl ?? asset.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download</a></div>
       </div>
     `;
   }).join("");
@@ -316,7 +299,7 @@ function renderReview(talent) {
     ? `
       <div class="player" style="margin-top:16px;width:272px">
         <video src="${video.url}" controls playsinline></video>
-        <div style="margin-top:10px"><a class="btn sm" href="${video.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download video</a></div>
+        <div style="margin-top:10px"><a class="btn sm" href="${video.downloadUrl ?? video.url}" download><svg class="ic" style="width:14px;height:14px"><use href="#i-download"/></svg> Download video</a></div>
       </div>
     `
     : "";
@@ -325,10 +308,11 @@ function renderReview(talent) {
 export function openPipeline() {
   bindOnce();
   cur = 0;
-  generating = false;
-  cancelling = false;
-  currentRequestId = null;
-  savedTalentId = null;
+  currentJobId = null;
+  currentJobStatus = null;
+  currentJobTalent = null;
+  currentJobError = null;
+  cancelRequested = false;
   intakeLoaded = false;
   wardrobeController = null;
   references = [null, null, null, null];
@@ -346,10 +330,6 @@ export function openPipeline() {
 }
 
 function closePipeline() {
-  if (generating) {
-    showToast("Cancel the generation first.", true);
-    return;
-  }
   els.overlay.hidden = true;
   document.body.classList.remove("locked");
 }
