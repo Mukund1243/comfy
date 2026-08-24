@@ -16,8 +16,10 @@ import {
   listTalents,
   updateTalent,
   updateTalentOwner,
+  updateTalentAsset,
 } from "./lib/talentStore.js";
 import { del as blobDel, list as blobList, put } from "@vercel/blob";
+import { loadVoiceWorkflowGraph, buildVoiceCloningPayload } from "./lib/voiceWorkflow.js";
 import {
   createSessionCookie,
   clearSessionCookie,
@@ -73,6 +75,8 @@ const CONTENT_TYPES = {
   ".mp4": "video/mp4",
   ".webm": "video/webm",
   ".mov": "video/quicktime",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
 };
 
 function loadDotEnv(filePath) {
@@ -239,6 +243,36 @@ function decodeImages(entries, label) {
 
     return { filename, type, buffer };
   });
+}
+
+const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
+
+/**
+ * Turns the base64 audio entry from a JSON body into the { filename, type,
+ * buffer } shape uploadImage expects. Voice samples travel as JSON for the same
+ * reason images do: Vercel rejects multipart bodies of real binary above ~1.2 MB.
+ */
+function decodeAudioFile(entry) {
+  const fail = (message) => {
+    const error = new Error(message);
+    error.status = 400;
+    throw error;
+  };
+
+  if (!entry || typeof entry.data !== "string" || !entry.data) fail("Voice sample is missing audio data.");
+
+  const type = typeof entry.type === "string" && entry.type.startsWith("audio/") ? entry.type : "audio/mpeg";
+  const buffer = Buffer.from(entry.data, "base64");
+  if (!buffer.length) fail("Voice sample decoded to empty audio.");
+  if (buffer.length > MAX_AUDIO_BYTES) {
+    fail(`Voice sample is larger than ${Math.round(MAX_AUDIO_BYTES / 1024 / 1024)} MB.`);
+  }
+
+  const filename = typeof entry.name === "string" && entry.name.trim()
+    ? entry.name.trim().slice(0, 120)
+    : "voice-sample.mp3";
+
+  return { filename, type, buffer };
 }
 
 async function uploadImage(file, apiKey) {
@@ -453,6 +487,61 @@ async function submitComfyGeneration(apiKey, body) {
   return { body, payload, workflow, referenceFiles: references, promptId };
 }
 
+function collectAudioAsset(outputs, saveNodeId) {
+  const output = outputs[saveNodeId];
+  if (!output) return null;
+  const groups = Object.values(output).filter((value) => Array.isArray(value));
+  for (const files of groups) {
+    for (const file of files || []) {
+      if (file?.filename) {
+        return { filename: file.filename, subfolder: file.subfolder || "", type: file.type || "output" };
+      }
+    }
+  }
+  return null;
+}
+
+const VOICE_POLL_INTERVAL_MS = 2000;
+const VOICE_MAX_WAIT_MS = 240000;
+
+// ponytail: blocks the request until Comfy finishes; fine for a single fast
+// audio job inside Vercel's 300s limit. If voice ever runs long, move it to the
+// submit-then-poll pattern the talent path uses.
+async function waitForCompletion(promptId, apiKey) {
+  const deadline = Date.now() + VOICE_MAX_WAIT_MS;
+  for (;;) {
+    const job = await readJobState(promptId, apiKey);
+    if (job.state === "failed") {
+      const error = new Error(job.error || "Voice generation failed.");
+      error.status = 502;
+      throw error;
+    }
+    if (job.state !== "running") return job.outputs;
+    if (Date.now() > deadline) {
+      const error = new Error("Voice generation timed out. It may still finish in Comfy Cloud.");
+      error.status = 504;
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, VOICE_POLL_INTERVAL_MS));
+  }
+}
+
+async function runVoiceCloning(apiKey, twinName, audioFile) {
+  const uploadedAudio = await uploadImage(audioFile, apiKey);
+  const { workflow, saveAudioNodeId } = buildVoiceCloningPayload(voiceWorkflowGraph, {
+    twinName,
+    audioFilename: uploadedAudio.filename,
+  });
+
+  const promptId = await submitWorkflow(workflow, apiKey);
+  const outputs = await waitForCompletion(promptId, apiKey);
+  const asset = collectAudioAsset(outputs, saveAudioNodeId);
+  if (!asset) {
+    throw new Error("Voice generation completed but no audio output was found.");
+  }
+  return { asset, promptId };
+}
+
 async function downloadComfyAsset(filename, subfolder, type, apiKey) {
   const params = new URLSearchParams({ filename, subfolder: subfolder || "", type: type || "output" });
   const response = await fetch(`${COMFYUI_ENDPOINT}/api/view?${params.toString()}`, {
@@ -562,6 +651,7 @@ async function proxyComfyView(res, url, apiKey) {
 }
 
 const workflowGraph = loadWorkflowGraph();
+const voiceWorkflowGraph = loadVoiceWorkflowGraph();
 const workflowSummary = getWorkflowSummary(workflowGraph);
 const wardrobeGroups = [
   {
@@ -797,6 +887,11 @@ const server = http.createServer(async (req, res) => {
           ownerId: user.id,
           name,
           status: "pending",
+          // Person traits ride distinct keys: normalizeBody() coerces a plain
+          // `height` to a Number for the workflow's image dimensions.
+          height: String(body.traitHeight || "").trim(),
+          eyes: String(body.traitEyes || "").trim(),
+          hair: String(body.traitHair || "").trim(),
           wardrobe: result.payload.wardrobe,
           clientOutfitUsed: result.payload.wardrobe?.source === "client",
           promptId: result.promptId,
@@ -831,6 +926,46 @@ const server = http.createServer(async (req, res) => {
       await updateTalent(talent.id, { status: "cancelled" });
 
       sendJson(res, { ok: true, promptId: talent.promptId || id });
+      return;
+    }
+
+    if (req.method === "POST" && url.pathname.startsWith("/api/talents/") && url.pathname.endsWith("/voice")) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = url.pathname.slice("/api/talents/".length, -"/voice".length);
+      const talent = await getTalent(id);
+      if (!talent || talent.ownerId !== user.id) {
+        sendJson(res, { error: "Not found" }, 404);
+        return;
+      }
+      try {
+        if (!user.comfyApiKey) {
+          sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        if (!body.audio) {
+          sendJson(res, { error: "Please upload a voice sample audio file." }, 400);
+          return;
+        }
+        const audioFile = decodeAudioFile(body.audio);
+
+        const { asset } = await runVoiceCloning(user.comfyApiKey, talent.name, audioFile);
+        const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, user.comfyApiKey);
+
+        // Blob-backed, like every other talent asset: the local disk is
+        // read-only on Vercel and wiped between requests.
+        const ext = extname(asset.filename) || ".mp3";
+        const stored = await storeTalentFile(id, `voice-sample${ext}`, buffer, CONTENT_TYPES[ext] || "audio/mpeg");
+        const updated = await updateTalentAsset(id, "voiceSample", { url: stored.url });
+        sendJson(res, { talent: updated });
+      } catch (error) {
+        sendJson(res, {
+          error: "Voice generation failed",
+          message: error instanceof Error ? error.message : "Unknown error",
+        }, error.status || 400);
+      }
       return;
     }
 

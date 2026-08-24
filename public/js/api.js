@@ -65,6 +65,16 @@ export async function deleteTalent(id) {
   return parseJson(response);
 }
 
+export async function generateVoiceSample(talentId, audioEntry) {
+  const response = await fetch(`/api/talents/${encodeURIComponent(talentId)}/voice`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ audio: audioEntry }),
+  });
+  const payload = await parseJson(response);
+  return payload.talent;
+}
+
 export async function cancelGeneration(requestId) {
   const response = await fetch(`/api/generations/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
   return parseJson(response);

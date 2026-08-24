@@ -99,6 +99,9 @@ async function processQueue() {
 
     const pending = await createTalent({
       name: payload.name,
+      traitHeight: payload.traitHeight,
+      traitEyes: payload.traitEyes,
+      traitHair: payload.traitHair,
       mode: payload.mode,
       wardrobe: payload.wardrobe,
       selectedEditorialNodeId: payload.selectedEditorialNodeId,

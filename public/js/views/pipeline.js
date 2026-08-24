@@ -3,6 +3,8 @@ import { createWardrobeController } from "../wardrobe.js";
 import { escapeHtml, formatFileSize, showToast } from "../util.js";
 import { goToTalent } from "../router.js";
 import { enqueueGeneration, cancelQueuedJob, getJob, onQueueChange } from "../queue.js";
+import { setPendingVoiceAudio } from "../pendingAudio.js";
+import { renderAudioPreview } from "../audioPreview.js";
 
 const REF_META = [
   { title: "Reference 1", subtitle: "Primary face" },
@@ -34,6 +36,7 @@ let currentJobStatus = null;
 let currentJobTalent = null;
 let currentJobError = null;
 let cancelRequested = false;
+let voiceAudioCleanup = null;
 
 function q(id) {
   return document.getElementById(id);
@@ -53,6 +56,10 @@ function bindOnce() {
     panels: Array.from(document.querySelectorAll("#pStage .panel")),
     refGrid: q("refGrid"),
     twinName: q("twinName"),
+    twinHeight: q("twinHeight"),
+    twinEyes: q("twinEyes"),
+    twinHair: q("twinHair"),
+    twinVoiceAudio: q("twinVoiceAudio"),
     fileInputPool: q("fileInputPool"),
     wardrobeModes: q("wardrobeModes"),
     wardrobeGroups: q("wardrobeGroups"),
@@ -74,6 +81,11 @@ function bindOnce() {
     fileInputs.push(input);
     els.fileInputPool.appendChild(input);
   }
+
+  els.twinVoiceAudio.addEventListener("change", () => {
+    if (voiceAudioCleanup) voiceAudioCleanup();
+    voiceAudioCleanup = renderAudioPreview(q("twinVoiceAudioPreview"), els.twinVoiceAudio.files?.[0] ?? null);
+  });
 
   els.scrim.addEventListener("click", closePipeline);
   els.closeBtn.addEventListener("click", closePipeline);
@@ -215,6 +227,7 @@ async function onPrimary() {
   }
   if (currentJobStatus === "done" && currentJobTalent) {
     const id = currentJobTalent.id;
+    setPendingVoiceAudio(els.twinVoiceAudio.files?.[0] ?? null);
     closePipeline();
     goToTalent(id);
     return;
@@ -237,6 +250,9 @@ function startGeneration() {
   // the job actually starts, so queued jobs don't hold megabytes of strings.
   const payload = {
     name,
+    traitHeight: els.twinHeight.value.trim(),
+    traitEyes: els.twinEyes.value.trim(),
+    traitHair: els.twinHair.value.trim(),
     mode: "character-sheet",
     wardrobe: wardrobeController.getPayload(),
     selectedEditorialNodeId: "editorial-1",
@@ -317,6 +333,13 @@ export function openPipeline() {
   wardrobeController = null;
   references = [null, null, null, null];
   els.twinName.value = "";
+  els.twinHeight.value = "";
+  els.twinEyes.value = "";
+  els.twinHair.value = "";
+  els.twinVoiceAudio.value = "";
+  if (voiceAudioCleanup) voiceAudioCleanup();
+  voiceAudioCleanup = null;
+  q("twinVoiceAudioPreview").innerHTML = "";
   els.genStatus.innerHTML = "";
   els.genResults.hidden = true;
   els.genResults.innerHTML = "";

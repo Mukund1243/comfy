@@ -38,6 +38,9 @@
       <a class="btn sm" href="https://platform.comfy.org/profile/home" target="_blank" rel="noopener noreferrer">Check balance</a>
       <a class="btn sm" href="https://comfy.org/cloud/pricing" target="_blank" rel="noopener noreferrer">Add credits</a>
       <button class="iconbtn" id="themeToggle" aria-label="Theme"><svg class="ic"><use href="#i-moon" class="theicon"/></svg></button>
+      <label class="accent-picker" title="Accent color" aria-label="Accent color">
+        <input type="color" id="accentColorPicker" value="#9d8dff">
+      </label>
       <button class="btn primary" id="newTwinBtn"><svg class="ic"><use href="#i-plus"/></svg> New twin</button>
       <div class="usermenu" id="userMenu" hidden>
         <button type="button" class="iconbtn usermenu-btn" id="userMenuBtn" aria-label="Account menu">
@@ -84,7 +87,7 @@
       </div>
     </header>
     <nav class="subnav" id="subnav">
-      <a data-t="assets" class="on">Assets</a><a data-t="twin">Digital twin</a><a data-t="motion">Motion</a>
+      <a data-t="assets" class="on">Assets</a><a data-t="twin">Digital twin</a><a data-t="motion">Motion</a><a data-t="voice">Voice</a>
     </nav>
   </div>
   <div class="pf-wrap">
@@ -102,10 +105,26 @@
       <div class="twinhero" id="pfTwinGrid"></div>
     </section>
 
-    <section class="section" id="motion">
-      <div class="sec-h"><div><div class="eyebrow"><svg class="ic" style="width:13px;height:13px"><use href="#i-play"/></svg> Motion</div><h2>Short clip</h2></div></div>
-      <div class="player" id="pfVideoHost"></div>
-    </section>
+    <div style="display:flex;gap:24px;flex-wrap:wrap;border-top:1px solid var(--line);padding:30px 0">
+      <section class="section" id="motion" style="border-top:0;padding:0;flex:1;min-width:280px">
+        <div class="sec-h"><div><div class="eyebrow"><svg class="ic" style="width:13px;height:13px"><use href="#i-play"/></svg> Motion</div><h2>Short clip</h2></div></div>
+        <div class="player" id="pfVideoHost"></div>
+      </section>
+
+      <section class="section" id="voice" style="border-top:0;padding:0;flex:1;min-width:280px">
+        <div class="sec-h"><div><div class="eyebrow"><svg class="ic" style="width:13px;height:13px"><use href="#i-mic"/></svg> Voice</div><h2>Voice sample</h2></div></div>
+        <div class="card" style="max-width:480px">
+          <div class="field" style="max-width:none">
+            <label class="lbl" for="pfVoiceAudio">Upload a short voice reference clip</label>
+            <input type="file" id="pfVoiceAudio" accept="audio/*">
+          </div>
+          <div id="pfVoiceAudioPreview"></div>
+          <button type="button" class="btn primary" id="pfVoiceGenerate">Generate voice sample</button>
+          <div id="pfVoiceStatus" style="margin-top:14px"></div>
+          <div id="pfVoiceResult" style="margin-top:14px"></div>
+        </div>
+      </section>
+    </div>
 
   </div>
 </div>
@@ -160,9 +179,28 @@
               <div class="eyebrow"><svg class="ic" style="width:13px;height:13px"><use href="#i-cube"/></svg> Stage 01 · Intake</div>
               <h1 class="title">Name &amp; reference photos</h1>
               <p class="lede">Give this twin a name, then bring in 4 reference photos of the talent.</p>
-              <div class="field">
-                <label class="lbl" for="twinName" style="margin-bottom:0">Twin name</label>
-                <input type="text" id="twinName" placeholder="e.g. Aiko" autocomplete="off">
+              <div style="display:flex;gap:16px;flex-wrap:wrap">
+                <div class="field" style="flex:2;min-width:200px">
+                  <label class="lbl" for="twinName" style="margin-bottom:0">Twin name</label>
+                  <input type="text" id="twinName" placeholder="e.g. Aiko" autocomplete="off">
+                </div>
+                <div class="field" style="flex:1;min-width:110px">
+                  <label class="lbl" for="twinHeight" style="margin-bottom:0">Height</label>
+                  <input type="text" id="twinHeight" placeholder="e.g. 165 cm" autocomplete="off">
+                </div>
+                <div class="field" style="flex:1;min-width:110px">
+                  <label class="lbl" for="twinEyes" style="margin-bottom:0">Eyes</label>
+                  <input type="text" id="twinEyes" placeholder="e.g. Brown" autocomplete="off">
+                </div>
+                <div class="field" style="flex:1;min-width:110px">
+                  <label class="lbl" for="twinHair" style="margin-bottom:0">Hair</label>
+                  <input type="text" id="twinHair" placeholder="e.g. Black, long" autocomplete="off">
+                </div>
+              </div>
+              <div class="field" style="max-width:360px">
+                <label class="lbl" for="twinVoiceAudio" style="margin-bottom:0">Voice sample (optional)</label>
+                <input type="file" id="twinVoiceAudio" accept="audio/*">
+                <div id="twinVoiceAudioPreview"></div>
               </div>
               <div class="refgrid" id="refGrid"></div>
               <div id="fileInputPool" hidden></div>
