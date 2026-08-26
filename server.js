@@ -52,7 +52,7 @@ function isStorageFailure(error) {
   const code = error?.code ?? "";
   const message = error?.message ?? "";
   return ["EROFS", "EACCES", "ENOSPC", "EPERM", "ENOENT"].includes(code)
-    || /Vercel Blob|suspended|store not found|unauthorized/i.test(message);
+    || /Vercel Blob|suspended|store not found|unauthorized|too many requests|rate limit/i.test(message);
 }
 
 function assertStorageConfigured() {
@@ -1254,11 +1254,11 @@ const server = http.createServer(async (req, res) => {
     // 5xx messages are internal: the login box was showing callers the server's
     // filesystem layout. Log the detail, tell the client only what it can act on.
     console.error(error);
-    sendJson(res, {
-      error: isStorageFailure(error)
-        ? STORAGE_UNAVAILABLE
-        : "Something went wrong on the server. Please try again.",
-    }, status);
+    if (isStorageFailure(error)) {
+      sendJson(res, { error: STORAGE_UNAVAILABLE }, 503);
+      return;
+    }
+    sendJson(res, { error: "Something went wrong on the server. Please try again." }, status);
   }
 });
 
