@@ -40,6 +40,14 @@ const useBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 // Fail at boot rather than at the first signup: without this key user records
 // cannot be sealed, and the failure would otherwise surface as a generic
 // "Signup failed" long after deploy.
+/** Distinguishes "this deployment cannot store anything" from a bad request. */
+function isStorageFailure(error) {
+  const code = error?.code ?? "";
+  const message = error?.message ?? "";
+  return ["EROFS", "EACCES", "ENOSPC", "EPERM"].includes(code)
+    || /Vercel Blob|suspended|store not found|unauthorized/i.test(message);
+}
+
 function assertStorageConfigured() {
   if (useBlobStorage() && !isEncryptionConfigured()) {
     throw new Error("USER_ENCRYPTION_KEY must be set when BLOB_READ_WRITE_TOKEN is present.");
@@ -694,9 +702,19 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
 
     if (req.method === "GET" && url.pathname === "/api/health") {
+      // storage says how this instance is configured, which is the difference
+      // between a working deploy and one where every signup fails. On a
+      // serverless host mode must be "blob": the filesystem fallback is for
+      // local runs only and its writes fail with EROFS once deployed.
+      // Booleans only, never the values.
       sendJson(res, {
         ok: true,
         service: "proxify-comfyui-workflow-studio",
+        storage: {
+          mode: useBlobStorage() ? "blob" : "filesystem",
+          sessionSecret: Boolean(process.env.SESSION_SECRET),
+          encryptionKey: isEncryptionConfigured(),
+        },
         timestamp: new Date().toISOString(),
       });
       return;
@@ -721,6 +739,13 @@ const server = http.createServer(async (req, res) => {
       } catch (error) {
         if (error.message === "EMAIL_TAKEN") {
           sendJson(res, { error: "An account with that email already exists." }, 409);
+          return;
+        }
+        // A bare "Signup failed" hid a misconfigured deployment behind what
+        // looked like a validation error, so name the cause when it is storage.
+        console.error("Signup failed:", error);
+        if (isStorageFailure(error)) {
+          sendJson(res, { error: "Account storage is unavailable, so the account could not be created. Check the deployment's Blob configuration." }, 503);
           return;
         }
         sendJson(res, { error: "Signup failed" }, 400);
