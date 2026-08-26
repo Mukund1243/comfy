@@ -742,6 +742,41 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/_selftest") {
       const { writeVersion, readVersion } = await import("./lib/blobRecords.js");
       const { list } = await import("@vercel/blob");
+      // ?email= / ?id= trace one real account through the exact lookup path.
+      if (url.searchParams.get("email") || url.searchParams.get("id")) {
+        const { list } = await import("@vercel/blob");
+        const { createHash } = await import("node:crypto");
+        const { open: unseal } = await import("./lib/secretBox.js");
+        const { readVersion } = await import("./lib/blobRecords.js");
+        const email = (url.searchParams.get("email") || "").trim().toLowerCase();
+        const trace = {};
+        if (email) {
+          const ptrPath = `users-by-email/${createHash("sha256").update(email).digest("hex")}.json`;
+          trace.pointerPath = ptrPath;
+          const { blobs } = await list({ prefix: ptrPath });
+          trace.pointerListedCount = blobs.length;
+          trace.pointerListedPaths = blobs.map((b) => b.pathname);
+          const match = blobs.find((b) => b.pathname === ptrPath);
+          trace.pointerExactMatch = Boolean(match);
+          if (match) {
+            const r = await fetch(match.downloadUrl || match.url, { cache: "no-store" });
+            trace.pointerFetchStatus = r.status;
+            const text = r.ok ? await r.text() : null;
+            trace.pointerUnsealed = text ? unseal(text) : null;
+          }
+        }
+        const uid = url.searchParams.get("id") || trace.pointerUnsealed?.id;
+        if (uid) {
+          const { blobs } = await list({ prefix: `users/${uid}/` });
+          trace.userListedCount = blobs.length;
+          trace.userListedPaths = blobs.map((b) => b.pathname);
+          const body = await readVersion("users/", uid);
+          trace.userRecordFound = Boolean(body);
+        }
+        sendJson(res, trace);
+        return;
+      }
+
       const id = randomUUID();
       const { createHash } = await import("node:crypto");
       const fp = (v) => (v ? createHash("sha256").update(v).digest("hex").slice(0, 12) : null);
