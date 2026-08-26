@@ -40,17 +40,28 @@ const useBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
 // Fail at boot rather than at the first signup: without this key user records
 // cannot be sealed, and the failure would otherwise surface as a generic
 // "Signup failed" long after deploy.
+const STORAGE_UNAVAILABLE = "Account storage is unavailable, so this deployment cannot sign anyone in. Check that a Blob store is connected.";
+
 /** Distinguishes "this deployment cannot store anything" from a bad request. */
 function isStorageFailure(error) {
   const code = error?.code ?? "";
   const message = error?.message ?? "";
-  return ["EROFS", "EACCES", "ENOSPC", "EPERM"].includes(code)
+  return ["EROFS", "EACCES", "ENOSPC", "EPERM", "ENOENT"].includes(code)
     || /Vercel Blob|suspended|store not found|unauthorized/i.test(message);
 }
 
 function assertStorageConfigured() {
   if (useBlobStorage() && !isEncryptionConfigured()) {
     throw new Error("USER_ENCRYPTION_KEY must be set when BLOB_READ_WRITE_TOKEN is present.");
+  }
+
+  // Deliberately a warning, not a throw: crashing would take /api/health down
+  // with it and remove the only way to see what is misconfigured.
+  if (process.env.VERCEL && !useBlobStorage()) {
+    console.error(
+      "BLOB_READ_WRITE_TOKEN is not set. Storage has fallen back to the local filesystem, "
+      + "which is read-only here, so every account operation will fail. Connect a Blob store.",
+    );
   }
 }
 
@@ -745,7 +756,7 @@ const server = http.createServer(async (req, res) => {
         // looked like a validation error, so name the cause when it is storage.
         console.error("Signup failed:", error);
         if (isStorageFailure(error)) {
-          sendJson(res, { error: "Account storage is unavailable, so the account could not be created. Check the deployment's Blob configuration." }, 503);
+          sendJson(res, { error: STORAGE_UNAVAILABLE }, 503);
           return;
         }
         sendJson(res, { error: "Signup failed" }, 400);
@@ -757,7 +768,21 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const email = (body.email || "").trim();
       const password = body.password || "";
-      const user = await getUserByEmail(email);
+
+      let user;
+      try {
+        user = await getUserByEmail(email);
+      } catch (error) {
+        // Without this the lookup's failure reached the sign-in box verbatim,
+        // as "ENOENT ... mkdir '/var/task/data'" on a deployment with no store.
+        console.error("Login lookup failed:", error);
+        if (isStorageFailure(error)) {
+          sendJson(res, { error: STORAGE_UNAVAILABLE }, 503);
+          return;
+        }
+        throw error;
+      }
+
       if (!user || !verifyPassword(password, user.passwordHash)) {
         sendJson(res, { error: "Invalid email or password." }, 401);
         return;
@@ -1134,8 +1159,18 @@ const server = http.createServer(async (req, res) => {
     // Honour a status the thrower set (readJsonBody tags bad bodies 400) so a
     // malformed request is not reported as a server fault.
     const status = error.status ?? 500;
-    if (status >= 500) console.error(error);
-    sendJson(res, { error: error.message || "Unexpected server error" }, status);
+    if (status < 500) {
+      sendJson(res, { error: error.message || "Request failed" }, status);
+      return;
+    }
+    // 5xx messages are internal: the login box was showing callers the server's
+    // filesystem layout. Log the detail, tell the client only what it can act on.
+    console.error(error);
+    sendJson(res, {
+      error: isStorageFailure(error)
+        ? STORAGE_UNAVAILABLE
+        : "Something went wrong on the server. Please try again.",
+    }, status);
   }
 });
 
