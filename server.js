@@ -743,7 +743,19 @@ const server = http.createServer(async (req, res) => {
       const { writeVersion, readVersion } = await import("./lib/blobRecords.js");
       const { list } = await import("@vercel/blob");
       const id = randomUUID();
-      const out = { storeIdSet: Boolean(process.env.BLOB_STORE_ID), rwTokenSet: Boolean(process.env.BLOB_READ_WRITE_TOKEN), steps: [] };
+      const { createHash } = await import("node:crypto");
+      const fp = (v) => (v ? createHash("sha256").update(v).digest("hex").slice(0, 12) : null);
+      const out = {
+        storeIdSet: Boolean(process.env.BLOB_STORE_ID),
+        rwTokenSet: Boolean(process.env.BLOB_READ_WRITE_TOKEN),
+        // fingerprints only, never the values: if these differ between calls the
+        // instances disagree and every session breaks at random.
+        sessionSecretFp: fp(process.env.SESSION_SECRET),
+        encryptionKeyFp: fp(process.env.USER_ENCRYPTION_KEY),
+        storeIdFp: fp(process.env.BLOB_STORE_ID),
+        deploymentId: process.env.VERCEL_DEPLOYMENT_ID ?? null,
+        steps: [],
+      };
       try {
         await writeVersion("probe/", id, "hello-" + Date.now());
         out.steps.push({ step: "write", ok: true });
