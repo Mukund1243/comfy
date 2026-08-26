@@ -5,6 +5,7 @@ import { goToTalent } from "../router.js";
 import { enqueueGeneration, cancelQueuedJob, getJob, onQueueChange } from "../queue.js";
 import { setPendingVoiceAudio } from "../pendingAudio.js";
 import { renderAudioPreview } from "../audioPreview.js";
+import { prepareVoiceUpload } from "../audioTrim.js";
 
 const REF_META = [
   { title: "Reference 1", subtitle: "Primary face" },
@@ -82,9 +83,10 @@ function bindOnce() {
     els.fileInputPool.appendChild(input);
   }
 
-  els.twinVoiceAudio.addEventListener("change", () => {
+  els.twinVoiceAudio.addEventListener("change", async () => {
+    const file = await prepareVoiceUpload(els.twinVoiceAudio);
     if (voiceAudioCleanup) voiceAudioCleanup();
-    voiceAudioCleanup = renderAudioPreview(q("twinVoiceAudioPreview"), els.twinVoiceAudio.files?.[0] ?? null);
+    voiceAudioCleanup = renderAudioPreview(q("twinVoiceAudioPreview"), file);
   });
 
   els.scrim.addEventListener("click", closePipeline);

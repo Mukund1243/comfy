@@ -4,6 +4,7 @@ import { goToRoster } from "../router.js";
 import { takePendingVoiceAudio } from "../pendingAudio.js";
 import { renderAudioPreview } from "../audioPreview.js";
 import { toBase64Image } from "../uploads.js";
+import { prepareVoiceUpload } from "../audioTrim.js";
 
 const OUTPUT_ORDER = [
   ["characterDownload", "Character download"],
@@ -55,8 +56,8 @@ function bindOnce() {
     });
   }
 
-  document.getElementById("pfVoiceAudio").addEventListener("change", () => {
-    showVoicePreview(document.getElementById("pfVoiceAudio").files?.[0] ?? null);
+  document.getElementById("pfVoiceAudio").addEventListener("change", async () => {
+    showVoicePreview(await prepareVoiceUpload(document.getElementById("pfVoiceAudio")));
   });
 
   document.getElementById("pfVoiceGenerate").addEventListener("click", async () => {
