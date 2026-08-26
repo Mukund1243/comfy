@@ -35,7 +35,12 @@ import {
 } from "./lib/userStore.js";
 import { isEncryptionConfigured } from "./lib/secretBox.js";
 
-const useBlobStorage = () => Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+// Vercel connects a Blob store one of two ways: an explicit read-write token,
+// or BLOB_STORE_ID plus the runtime OIDC token, which is what the dashboard
+// wires up now. Accept either, or a connected store looks like no store at all
+// and the app silently falls back to a filesystem it cannot write to.
+const useBlobStorage = () =>
+  Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
 
 // Fail at boot rather than at the first signup: without this key user records
 // cannot be sealed, and the failure would otherwise surface as a generic
@@ -59,7 +64,8 @@ function assertStorageConfigured() {
   // with it and remove the only way to see what is misconfigured.
   if (process.env.VERCEL && !useBlobStorage()) {
     console.error(
-      "BLOB_READ_WRITE_TOKEN is not set. Storage has fallen back to the local filesystem, "
+      "No Blob store is connected (neither BLOB_READ_WRITE_TOKEN nor BLOB_STORE_ID is set). "
+      + "Storage has fallen back to the local filesystem, "
       + "which is read-only here, so every account operation will fail. Connect a Blob store.",
     );
   }
