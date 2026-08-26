@@ -737,6 +737,41 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // TEMPORARY diagnostic: write a record, then read it back the same way the
+    // auth path does, and report exactly what the store returns at each step.
+    if (req.method === "GET" && url.pathname === "/api/_selftest") {
+      const { writeVersion, readVersion } = await import("./lib/blobRecords.js");
+      const { list } = await import("@vercel/blob");
+      const id = randomUUID();
+      const out = { storeIdSet: Boolean(process.env.BLOB_STORE_ID), rwTokenSet: Boolean(process.env.BLOB_READ_WRITE_TOKEN), steps: [] };
+      try {
+        await writeVersion("probe/", id, "hello-" + Date.now());
+        out.steps.push({ step: "write", ok: true });
+
+        for (let attempt = 1; attempt <= 3; attempt += 1) {
+          const { blobs } = await list({ prefix: `probe/${id}/` });
+          const read = await readVersion("probe/", id);
+          out.steps.push({
+            step: `read#${attempt}`,
+            listed: blobs.length,
+            paths: blobs.map((b) => b.pathname),
+            urls: blobs.map((b) => b.url),
+            readBody: read,
+          });
+          if (read) break;
+          await delay(1000);
+        }
+
+        const all = await list({ prefix: "users/" });
+        out.userBlobs = all.blobs.length;
+        out.sampleUserPaths = all.blobs.slice(0, 4).map((b) => b.pathname);
+      } catch (error) {
+        out.error = String(error && error.message);
+      }
+      sendJson(res, out);
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/api/auth/signup") {
       try {
         const body = await readJsonBody(req);
