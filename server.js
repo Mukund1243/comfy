@@ -831,7 +831,14 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === "GET" && url.pathname === "/api/auth/me") {
       const user = await getOptionalUser(req);
-      sendJson(res, { user: user ? publicUser(user) : null });
+      if (!user) {
+        sendJson(res, { user: null });
+        return;
+      }
+      // Confirm a missing key, so the account badge never reads "No API key set
+      // yet" off a stale record moments after the user saved one.
+      const comfyApiKey = await resolveApiKey(user);
+      sendJson(res, { user: publicUser({ ...user, comfyApiKey }) });
       return;
     }
 
