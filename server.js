@@ -723,6 +723,22 @@ const wardrobeGroups = [
   },
 ];
 
+const API_KEY_RECHECK_DELAY_MS = 800;
+
+/**
+ * Blob is not read-your-write consistent: a key saved a second ago can be
+ * missing from the very next read, which made generation refuse with "set your
+ * API key" right after the user set one. A missing key is therefore confirmed
+ * with one delayed re-read before it is believed. Only the path that is about
+ * to fail pays the delay.
+ */
+async function resolveApiKey(user) {
+  if (user.comfyApiKey) return user.comfyApiKey;
+  await new Promise((resolve) => setTimeout(resolve, API_KEY_RECHECK_DELAY_MS));
+  const fresh = await getUserById(user.id);
+  return fresh?.comfyApiKey || null;
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -889,13 +905,14 @@ const server = http.createServer(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
       try {
-        if (!user.comfyApiKey) {
+        const confirmedKey = await resolveApiKey(user);
+        if (!confirmedKey) {
           sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
           return;
         }
 
         const result = await submitComfyGeneration(
-          user.comfyApiKey,
+          confirmedKey,
           normalizeBody(await readJsonBody(req)),
         );
 
@@ -919,11 +936,12 @@ const server = http.createServer(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
       try {
-        if (!user.comfyApiKey) {
+        const confirmedKey = await resolveApiKey(user);
+        if (!confirmedKey) {
           sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
           return;
         }
-        const apiKey = user.comfyApiKey;
+        const apiKey = confirmedKey;
 
         const body = normalizeBody(await readJsonBody(req));
         const name = String(body.name || "").trim();
@@ -1023,7 +1041,8 @@ const server = http.createServer(async (req, res) => {
         return;
       }
       try {
-        if (!user.comfyApiKey) {
+        const confirmedKey = await resolveApiKey(user);
+        if (!confirmedKey) {
           sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
           return;
         }
@@ -1035,8 +1054,8 @@ const server = http.createServer(async (req, res) => {
         }
         const audioFile = decodeAudioFile(body.audio);
 
-        const { asset } = await runVoiceCloning(user.comfyApiKey, talent.name, audioFile);
-        const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, user.comfyApiKey);
+        const { asset } = await runVoiceCloning(confirmedKey, talent.name, audioFile);
+        const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
 
         // Blob-backed, like every other talent asset: the local disk is
         // read-only on Vercel and wiped between requests.
@@ -1057,7 +1076,8 @@ const server = http.createServer(async (req, res) => {
       const user = await requireAuth(req, res);
       if (!user) return;
       try {
-        if (!user.comfyApiKey) {
+        const confirmedKey = await resolveApiKey(user);
+        if (!confirmedKey) {
           sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
           return;
         }
@@ -1072,8 +1092,8 @@ const server = http.createServer(async (req, res) => {
         }
         const audioFile = decodeAudioFile(body.audio);
 
-        const { asset } = await runVoiceCloning(user.comfyApiKey, name, audioFile);
-        const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, user.comfyApiKey);
+        const { asset } = await runVoiceCloning(confirmedKey, name, audioFile);
+        const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
         const ext = extname(asset.filename).toLowerCase();
         const contentType = ext === ".wav" ? "audio/wav" : "audio/mpeg";
         res.writeHead(200, { "Content-Type": contentType, "Content-Length": buffer.length, "Cache-Control": "no-store" });
@@ -1121,7 +1141,7 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, { error: "Not found" }, 404);
           return;
         }
-        const apiKey = user.comfyApiKey;
+        const apiKey = await resolveApiKey(user);
         if (!apiKey) {
           sendJson(res, { error: "Set your ComfyUI Cloud API key to check generation status." }, 400);
           return;
