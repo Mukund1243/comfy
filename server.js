@@ -723,7 +723,7 @@ const wardrobeGroups = [
   },
 ];
 
-const API_KEY_RECHECK_DELAY_MS = 800;
+const API_KEY_RECHECK_DELAYS_MS = [400, 800, 1200];
 
 /**
  * Blob is not read-your-write consistent: a key saved a second ago can be
@@ -734,9 +734,12 @@ const API_KEY_RECHECK_DELAY_MS = 800;
  */
 async function resolveApiKey(user) {
   if (user.comfyApiKey) return user.comfyApiKey;
-  await new Promise((resolve) => setTimeout(resolve, API_KEY_RECHECK_DELAY_MS));
-  const fresh = await getUserById(user.id);
-  return fresh?.comfyApiKey || null;
+  for (const delay of API_KEY_RECHECK_DELAYS_MS) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    const fresh = await getUserById(user.id);
+    if (fresh?.comfyApiKey) return fresh.comfyApiKey;
+  }
+  return null;
 }
 
 const server = http.createServer(async (req, res) => {
@@ -890,7 +893,7 @@ const server = http.createServer(async (req, res) => {
             wardrobe: body.wardrobe ?? null,
             clientOutfit: body.clientOutfit ?? null,
           },
-          hasApiKey: Boolean(user.comfyApiKey),
+          hasApiKey: Boolean(await resolveApiKey(user)),
           activeNodeId: payload.activeNodeId,
           activeNodeTitle: payload.activeNodeTitle,
           comfyuiEndpoint: COMFYUI_ENDPOINT,
