@@ -1,5 +1,5 @@
 import { createTalent, cancelGeneration, getTalentStatus } from "./api.js";
-import { encodeForUpload } from "./uploads.js";
+import { encodeForUpload, toBase64Image } from "./uploads.js";
 import { showToast } from "./util.js";
 import { refresh } from "./router.js";
 
@@ -96,6 +96,9 @@ async function processQueue() {
     const sourceFiles = [...payload.referenceFiles];
     if (payload.clientOutfitFile) sourceFiles.push(payload.clientOutfitFile);
     const encoded = await encodeForUpload(sourceFiles);
+    // Audio is encoded on its own: encodeForUpload downscales images, which
+    // would corrupt an audio file.
+    const audio = payload.voiceFile ? await toBase64Image(payload.voiceFile) : null;
 
     const pending = await createTalent({
       name: payload.name,
@@ -107,6 +110,7 @@ async function processQueue() {
       selectedEditorialNodeId: payload.selectedEditorialNodeId,
       referenceImages: encoded.slice(0, 4),
       clientOutfitImage: payload.clientOutfitFile ? encoded[4] : null,
+      audio,
     });
 
     next.talentId = pending.id;

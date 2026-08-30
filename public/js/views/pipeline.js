@@ -1,4 +1,4 @@
-import { getIntake } from "../api.js";
+import { getIntake, previewVoiceSample } from "../api.js";
 import { createWardrobeController } from "../wardrobe.js";
 import { escapeHtml, formatFileSize, showToast } from "../util.js";
 import { goToTalent } from "../router.js";
@@ -6,6 +6,7 @@ import { enqueueGeneration, cancelQueuedJob, getJob, onQueueChange } from "../qu
 import { setPendingVoiceAudio } from "../pendingAudio.js";
 import { renderAudioPreview } from "../audioPreview.js";
 import { prepareVoiceUpload } from "../audioTrim.js";
+import { toBase64Image } from "../uploads.js";
 
 const REF_META = [
   { title: "Reference 1", subtitle: "Primary face" },
@@ -38,6 +39,8 @@ let currentJobTalent = null;
 let currentJobError = null;
 let cancelRequested = false;
 let voiceAudioCleanup = null;
+let voiceTestCleanup = null;
+let voiceTesting = false;
 
 function q(id) {
   return document.getElementById(id);
@@ -61,6 +64,8 @@ function bindOnce() {
     twinEyes: q("twinEyes"),
     twinHair: q("twinHair"),
     twinVoiceAudio: q("twinVoiceAudio"),
+    twinVoiceTestBtn: q("twinVoiceTestBtn"),
+    twinVoiceTestResult: q("twinVoiceTestResult"),
     fileInputPool: q("fileInputPool"),
     wardrobeModes: q("wardrobeModes"),
     wardrobeGroups: q("wardrobeGroups"),
@@ -87,6 +92,31 @@ function bindOnce() {
     const file = await prepareVoiceUpload(els.twinVoiceAudio);
     if (voiceAudioCleanup) voiceAudioCleanup();
     voiceAudioCleanup = renderAudioPreview(q("twinVoiceAudioPreview"), file);
+    updateVoiceTestButton();
+  });
+
+  els.twinName.addEventListener("input", updateVoiceTestButton);
+
+  els.twinVoiceTestBtn.addEventListener("click", async () => {
+    const name = els.twinName.value.trim();
+    const audioFile = els.twinVoiceAudio.files?.[0];
+    if (!name || !audioFile || voiceTesting) return;
+
+    voiceTesting = true;
+    updateVoiceTestButton();
+    els.twinVoiceTestResult.innerHTML = `<div class="review-note"><span class="spin"></span> Testing voice clone...</div>`;
+
+    try {
+      const blob = await previewVoiceSample(name, await toBase64Image(audioFile));
+      const resultFile = new File([blob], "voice-test.mp3", { type: blob.type || "audio/mpeg" });
+      if (voiceTestCleanup) voiceTestCleanup();
+      voiceTestCleanup = renderAudioPreview(els.twinVoiceTestResult, resultFile);
+    } catch (error) {
+      els.twinVoiceTestResult.innerHTML = `<div class="review-note" style="border-color:#e0607a;color:#e0607a">${escapeHtml(error.message)}</div>`;
+    } finally {
+      voiceTesting = false;
+      updateVoiceTestButton();
+    }
   });
 
   els.scrim.addEventListener("click", closePipeline);
@@ -113,6 +143,13 @@ function bindOnce() {
       render();
     }
   });
+}
+
+function updateVoiceTestButton() {
+  const hasName = Boolean(els.twinName.value.trim());
+  const hasAudio = Boolean(els.twinVoiceAudio.files?.[0]);
+  els.twinVoiceTestBtn.disabled = voiceTesting || !hasName || !hasAudio;
+  els.twinVoiceTestBtn.textContent = voiceTesting ? "Testing..." : "Test voice";
 }
 
 function syncRef(index, file) {
@@ -229,7 +266,9 @@ async function onPrimary() {
   }
   if (currentJobStatus === "done" && currentJobTalent) {
     const id = currentJobTalent.id;
-    setPendingVoiceAudio(els.twinVoiceAudio.files?.[0] ?? null);
+    if (!currentJobTalent.assets?.voiceSample) {
+      setPendingVoiceAudio(els.twinVoiceAudio.files?.[0] ?? null);
+    }
     closePipeline();
     goToTalent(id);
     return;
@@ -260,6 +299,7 @@ function startGeneration() {
     selectedEditorialNodeId: "editorial-1",
     referenceFiles: references.slice(0, 4).map((ref) => ref.file),
     clientOutfitFile: wardrobeController.getClientOutfitFile(),
+    voiceFile: els.twinVoiceAudio.files?.[0] ?? null,
   };
 
   cancelRequested = false;
@@ -287,7 +327,8 @@ function updateGenStatus() {
   if (currentJobStatus === "queued") {
     els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Queued — another twin is generating first. This one starts automatically.</div>`;
   } else if (currentJobStatus === "generating") {
-    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> Generating character download, editorials, and video — this can take a few minutes. You can close this and start another twin; this one keeps going in the background.</div>`;
+    const voiceNote = els.twinVoiceAudio.files?.[0] ? "Cloning the voice sample, then generating" : "Generating";
+    els.genStatus.innerHTML = `<div class="review-note"><span class="spin"></span> ${voiceNote} character download, editorials, and video — this can take a few minutes. You can close this and start another twin; this one keeps going in the background.</div>`;
   } else if (currentJobStatus === "done" && currentJobTalent) {
     els.genStatus.innerHTML = `<div class="review-note"><svg class="ic" style="color:var(--mint);width:16px;height:16px"><use href="#i-check"/></svg> Saved to your library as "${escapeHtml(currentJobTalent.name)}".</div>`;
     renderReview(currentJobTalent);
@@ -342,6 +383,11 @@ export function openPipeline() {
   if (voiceAudioCleanup) voiceAudioCleanup();
   voiceAudioCleanup = null;
   q("twinVoiceAudioPreview").innerHTML = "";
+  if (voiceTestCleanup) voiceTestCleanup();
+  voiceTestCleanup = null;
+  voiceTesting = false;
+  els.twinVoiceTestResult.innerHTML = "";
+  updateVoiceTestButton();
   els.genStatus.innerHTML = "";
   els.genResults.hidden = true;
   els.genResults.innerHTML = "";

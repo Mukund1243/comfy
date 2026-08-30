@@ -529,12 +529,21 @@ function collectAudioAsset(outputs, saveNodeId) {
 const VOICE_POLL_INTERVAL_MS = 2000;
 const VOICE_MAX_WAIT_MS = 240000;
 
+/** Aborts a wait as soon as the client hangs up, so a dead request stops polling. */
+function throwIfAborted(signal) {
+  if (!signal?.aborted) return;
+  const error = new Error("Generation cancelled.");
+  error.status = 499;
+  throw error;
+}
+
 // ponytail: blocks the request until Comfy finishes; fine for a single fast
 // audio job inside Vercel's 300s limit. If voice ever runs long, move it to the
 // submit-then-poll pattern the talent path uses.
-async function waitForCompletion(promptId, apiKey) {
+async function waitForCompletion(promptId, apiKey, signal) {
   const deadline = Date.now() + VOICE_MAX_WAIT_MS;
   for (;;) {
+    throwIfAborted(signal);
     const job = await readJobState(promptId, apiKey);
     if (job.state === "failed") {
       const error = new Error(job.error || "Voice generation failed.");
@@ -551,7 +560,7 @@ async function waitForCompletion(promptId, apiKey) {
   }
 }
 
-async function runVoiceCloning(apiKey, twinName, audioFile) {
+async function runVoiceCloning(apiKey, twinName, audioFile, signal) {
   const uploadedAudio = await uploadImage(audioFile, apiKey);
   const { workflow, saveAudioNodeId } = buildVoiceCloningPayload(voiceWorkflowGraph, {
     twinName,
@@ -559,7 +568,7 @@ async function runVoiceCloning(apiKey, twinName, audioFile) {
   });
 
   const promptId = await submitWorkflow(workflow, apiKey);
-  const outputs = await waitForCompletion(promptId, apiKey);
+  const outputs = await waitForCompletion(promptId, apiKey, signal);
   const asset = collectAudioAsset(outputs, saveAudioNodeId);
   if (!asset) {
     throw new Error("Voice generation completed but no audio output was found.");
@@ -923,10 +932,29 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
+        // Voice first, when a sample was supplied: it is a short job, and doing
+        // it here means the pending talent already carries its voice sample
+        // while the character sheet renders. Blocking is safe inside Vercel's
+        // 300s limit; the long character-sheet render stays submit-then-poll.
+        const talentId = randomUUID();
+        let voiceAssets = {};
+        if (body.audio) {
+          const audioFile = decodeAudioFile(body.audio);
+          const { asset } = await runVoiceCloning(apiKey, name, audioFile);
+          const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, apiKey);
+          const ext = extname(asset.filename).toLowerCase() || ".mp3";
+          const stored = await storeTalentFile(
+            talentId,
+            `voice-sample${ext}`,
+            buffer,
+            CONTENT_TYPES[ext] || "audio/mpeg",
+          );
+          voiceAssets = { voiceSample: { url: stored.url } };
+        }
+
         // Submit only. The render runs for 3-11 minutes, so the request returns
         // a pending talent and the client polls /api/talents/:id/status.
         const result = await submitComfyGeneration(apiKey, body);
-        const talentId = randomUUID();
 
         // References are stored now, while their bytes are still in hand; the
         // finalize step runs in a later request that no longer has them.
@@ -951,7 +979,7 @@ const server = http.createServer(async (req, res) => {
           wardrobe: result.payload.wardrobe,
           clientOutfitUsed: result.payload.wardrobe?.source === "client",
           promptId: result.promptId,
-          assets: {},
+          assets: voiceAssets,
           references,
         });
 
@@ -1025,6 +1053,40 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    if (req.method === "POST" && url.pathname === "/api/voice-preview") {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      try {
+        if (!user.comfyApiKey) {
+          sendJson(res, { error: "Set your ComfyUI Cloud API key from the account menu (top right) to generate." }, 400);
+          return;
+        }
+
+        // base64-in-JSON, like every other binary upload here: multipart bodies
+        // over ~1.2 MB fail on Vercel and voice samples routinely exceed that.
+        const body = await readJsonBody(req);
+        const name = String(body.name || "").trim();
+        if (!body.audio) {
+          sendJson(res, { error: "Please upload a voice sample audio file." }, 400);
+          return;
+        }
+        const audioFile = decodeAudioFile(body.audio);
+
+        const { asset } = await runVoiceCloning(user.comfyApiKey, name, audioFile);
+        const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, user.comfyApiKey);
+        const ext = extname(asset.filename).toLowerCase();
+        const contentType = ext === ".wav" ? "audio/wav" : "audio/mpeg";
+        res.writeHead(200, { "Content-Type": contentType, "Content-Length": buffer.length, "Cache-Control": "no-store" });
+        res.end(buffer);
+      } catch (error) {
+        sendJson(res, {
+          error: "Voice preview failed",
+          message: error instanceof Error ? error.message : "Unknown error",
+        }, error.status || 400);
+      }
+      return;
+    }
+
     if (req.method === "GET" && url.pathname === "/api/talents") {
       const user = await requireAuth(req, res);
       if (!user) return;
@@ -1092,7 +1154,12 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const updated = await updateTalent(id, { status: "ready", assets: assetMap });
+        // Merge, never replace: a voice sample cloned at submit time already
+        // lives in talent.assets and is not part of this render's outputs.
+        const updated = await updateTalent(id, {
+          status: "ready",
+          assets: { ...(talent.assets || {}), ...assetMap },
+        });
         sendJson(res, { state: "success", talent: updated });
       } catch (error) {
         sendJson(res, {

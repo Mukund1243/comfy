@@ -75,6 +75,20 @@ export async function generateVoiceSample(talentId, audioEntry) {
   return payload.talent;
 }
 
+/** Returns the cloned audio as a Blob. Sends base64 JSON: multipart 503s on Vercel. */
+export async function previewVoiceSample(name, audioEntry) {
+  const response = await fetch("/api/voice-preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, audio: audioEntry }),
+  });
+  if (!response.ok) {
+    // The error path answers JSON; reuse parseJson so 413/503 text pages still read well.
+    await parseJson(response);
+  }
+  return response.blob();
+}
+
 export async function cancelGeneration(requestId) {
   const response = await fetch(`/api/generations/${encodeURIComponent(requestId)}/cancel`, { method: "POST" });
   return parseJson(response);
