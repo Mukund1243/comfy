@@ -82,7 +82,7 @@
       <button class="iconbtn" id="pfBack" aria-label="Back to roster"><svg class="ic"><use href="#i-left"/></svg></button>
       <div class="crumb"><span data-nav="roster">Roster</span><span class="sep">/</span><span class="cur" id="pfName">Talent</span></div>
       <div class="ml" style="display:flex;align-items:center;gap:12px">
-        <span class="pill mint"><svg class="ic" style="width:13px;height:13px"><use href="#i-check"/></svg> Saved</span>
+        <span class="pill mint" id="pfStatus"><svg class="ic" style="width:13px;height:13px"><use href="#i-check"/></svg> Saved</span>
         <button class="iconbtn" id="pfDelete" aria-label="Delete this twin" title="Delete this twin"><svg class="ic"><use href="#i-trash"/></svg></button>
       </div>
     </header>
@@ -91,6 +91,7 @@
     </nav>
   </div>
   <div class="pf-wrap">
+    <div id="pfNote"></div>
 
     <section class="section" id="assets">
       <div class="sec-h"><div><div class="eyebrow"><svg class="ic" style="width:13px;height:13px"><use href="#i-cube"/></svg> Intake</div><h2>Reference photos</h2></div></div>

@@ -5,9 +5,13 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 
 import {
+  WARDROBE_ITEMS,
   buildComfyUIPayload,
   getWorkflowSummary,
+  imageRef,
   loadWorkflowGraph,
+  patchImageNodes,
+  usedWardrobeItems,
 } from "./lib/workflow.js";
 import {
   addTalent,
@@ -77,11 +81,11 @@ const GENERATED_DIR = join(PUBLIC_DIR, "generated");
 const COMFYUI_ENV_PATH = resolve("C:/Users/Administrator/Documents/Comfyui/.env.local");
 
 const TALENT_ASSET_NODES = {
-  "209": { key: "characterDownload", base: "character-download" },
-  "89": { key: "editorial1", base: "editorial-1" },
-  "90": { key: "editorial2", base: "editorial-2" },
-  "91": { key: "editorial3", base: "editorial-3" },
-  "114": { key: "video", base: "video" },
+  "209": { key: "characterDownload", base: "character-download", label: "character sheet" },
+  "89": { key: "editorial1", base: "editorial-1", label: "editorial 1" },
+  "90": { key: "editorial2", base: "editorial-2", label: "editorial 2" },
+  "91": { key: "editorial3", base: "editorial-3", label: "editorial 3" },
+  "114": { key: "video", base: "video", label: "video" },
 };
 
 const PORT = Number.parseInt(process.env.PORT ?? "3000", 10);
@@ -336,13 +340,34 @@ async function uploadImage(file, apiKey) {
   };
 }
 
-function patchReferenceNodes(workflow, uploadedRefs) {
-  const nodeIds = ["38", "12", "37", "160"];
-  for (let index = 0; index < uploadedRefs.length && index < nodeIds.length; index += 1) {
-    const nodeId = nodeIds[index];
-    if (!workflow[nodeId]?.inputs) continue;
-    workflow[nodeId].inputs.image = uploadedRefs[index].filename;
+const WARDROBE_DIR = resolve(PUBLIC_DIR, "assets", "wardrobe");
+
+/**
+ * Uploads only the garments this twin wears -- at most a shirt and pants, or one
+ * dress, so roughly 1.7-3.6 MB rather than the 18 MB of the whole rack.
+ *
+ * The filename is deterministic and uploadImage already sends overwrite=true,
+ * so re-uploading is idempotent: Comfy replaces the bytes instead of piling up
+ * Shirt-A_00001.png copies.
+ *
+ * ponytail: re-uploads on every generation rather than caching what a key
+ * already has. Bookkeeping that can go stale would reintroduce exactly this bug
+ * while hiding it; if the cost ever shows up in practice, cache the uploaded
+ * name per key and re-upload on the first "doesn't exist" failure.
+ */
+async function uploadWardrobe(wardrobe, apiKey) {
+  const uploaded = {};
+  for (const itemId of usedWardrobeItems(wardrobe)) {
+    const item = WARDROBE_ITEMS[itemId];
+    if (!item) continue;
+    const buffer = await readFile(join(WARDROBE_DIR, item.file));
+    const stored = await uploadImage(
+      { buffer, filename: item.file, type: "image/png" },
+      apiKey,
+    );
+    uploaded[itemId] = imageRef(stored);
   }
+  return uploaded;
 }
 
 async function submitWorkflow(workflow, apiKey) {
@@ -461,6 +486,15 @@ async function readResponse(response) {
 function describeComfyError(status, body, context) {
   console.error(`Comfy Cloud ${context} failed (${status}):`, String(body).slice(0, 500));
 
+  // Checked before the status ladder: Comfy sends this on whichever status the
+  // endpoint happens to use, and read as a bare 401 it sends people off to
+  // re-copy a key that was never the problem.
+  if (String(body).includes("FREE_TIER_NOT_ALLOWED")) {
+    return "This Comfy Cloud account is on the free tier, which cannot use the API at all. "
+      + "API access needs a paid Comfy Cloud plan — upgrade at comfy.org/cloud/pricing, then "
+      + "re-save your key from the account menu (top right).";
+  }
+
   if (status === 401 || status === 403) {
     return "Comfy Cloud rejected your API key. Open the account menu (top right) and re-save it — "
       + "copy the whole key from platform.comfy.org/profile/api-keys, and check your Comfy Cloud "
@@ -505,8 +539,10 @@ async function verifyComfyKey(apiKey) {
       signal: AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS),
     });
 
-    if (isKeyRejection(response.status)) {
-      const body = await readResponse(response).catch(() => "");
+    const body = response.ok ? "" : await readResponse(response).catch(() => "");
+
+    // A plan that cannot use the API at all is as good a rejection as a bad key.
+    if (isKeyRejection(response.status) || body.includes("FREE_TIER_NOT_ALLOWED")) {
       return { ok: false, message: describeComfyError(response.status, body, "key check") };
     }
     if (response.status === 402) {
@@ -594,19 +630,29 @@ async function submitComfyGeneration(apiKey, body) {
     uploadedRefs.push(await uploadImage(file, apiKey));
   }
 
+  let outfitRef = null;
   if (body.clientOutfitImage) {
     const [outfit] = decodeImages([body.clientOutfitImage], "client outfit");
     const uploadedOutfit = await uploadImage(outfit, apiKey);
+    outfitRef = imageRef(uploadedOutfit);
     body.clientOutfit = {
       ...(body.clientOutfit || {}),
-      name: uploadedOutfit.filename,
+      name: outfitRef,
       uploaded: true,
     };
   }
 
   const payload = buildComfyUIPayload(workflowGraph, body);
-  const workflow = JSON.parse(JSON.stringify(payload.workflow));
-  patchReferenceNodes(workflow, uploadedRefs);
+  const workflow = payload.workflow;
+
+  // The garments have to exist in THIS account's Comfy input folder; the
+  // filenames the workflow ships with belong to its author's account.
+  const wardrobeRefs = await uploadWardrobe(payload.wardrobe, apiKey);
+  patchImageNodes(workflow, {
+    refs: uploadedRefs.map(imageRef),
+    outfit: outfitRef,
+    wardrobe: wardrobeRefs,
+  });
 
   const promptId = await submitWorkflow(workflow, apiKey);
   return { body, payload, workflow, referenceFiles: references, promptId };
@@ -1273,6 +1319,10 @@ const server = http.createServer(async (req, res) => {
           id: talent.id,
           name: talent.name,
           createdAt: talent.createdAt,
+          // Records written before status existed are finished work, not failures.
+          status: talent.status ?? "ready",
+          error: talent.error ?? null,
+          missingAssets: talent.missingAssets ?? [],
           wardrobe: talent.wardrobe,
           coverUrl: talent.assets?.editorial1?.url ?? talent.assets?.characterDownload?.url ?? null,
         })),
@@ -1317,10 +1367,16 @@ const server = http.createServer(async (req, res) => {
         const assets = collectAssets(workflowGraph, job.outputs);
         const { assetMap } = await persistTalentAssets(id, assets, [], apiKey);
 
-        const requiredKeys = Object.values(TALENT_ASSET_NODES).map((mapping) => mapping.key);
-        const missing = requiredKeys.filter((key) => !assetMap[key]);
-        if (missing.length) {
-          const message = `Generation completed but missing expected outputs: ${missing.join(", ")}`;
+        // Anything that rendered is already stored and is work the user paid
+        // for. Only a wholly empty render is a failure; a partial one is a
+        // usable twin that says what it is missing, rather than five assets
+        // hidden because one node did not finish.
+        const expected = Object.values(TALENT_ASSET_NODES);
+        const missing = expected.filter((mapping) => !assetMap[mapping.key]).map((m) => m.label);
+
+        if (missing.length === expected.length) {
+          const message = "The render finished but produced no images. That usually means a node "
+            + "failed part-way through — generate this twin again.";
           const updated = await updateTalent(id, { status: "failed", error: message });
           sendJson(res, { state: "failed", error: message, talent: updated });
           return;
@@ -1330,9 +1386,14 @@ const server = http.createServer(async (req, res) => {
         // lives in talent.assets and is not part of this render's outputs.
         const updated = await updateTalent(id, {
           status: "ready",
+          missingAssets: missing,
+          error: missing.length
+            ? `This twin is missing its ${missing.join(", ")}. Everything else rendered and is `
+              + "ready to use. Generate the twin again if you need the rest."
+            : null,
           assets: { ...(talent.assets || {}), ...assetMap },
         });
-        sendJson(res, { state: "success", talent: updated });
+        sendJson(res, { state: "success", talent: updated, missing });
       } catch (error) {
         sendJson(res, {
           error: "Status check failed",

@@ -1,11 +1,41 @@
-import { getTalents, deleteTalent } from "../api.js";
-import { escapeHtml, showToast } from "../util.js";
+import { getTalents, deleteTalent, getTalentStatus } from "../api.js";
+import { escapeHtml, showToast, talentState } from "../util.js";
 import { goToTalent } from "../router.js";
 import { openPipeline } from "./pipeline.js";
 import { getQueueSnapshot, onQueueChange, cancelQueuedJob } from "../queue.js";
 
 let queueUnsubscribe = null;
 let cachedTalents = [];
+
+const RESUME_LIMIT = 3;
+
+/**
+ * Collects twins whose render finished while nobody was watching.
+ *
+ * A talent only leaves "pending" when a browser polls its status, so closing
+ * the tab mid-render left the record pending forever and the finished outputs
+ * uncollected -- work the user had paid for and could not reach. The status
+ * route already does the whole recovery, it just needed calling again.
+ *
+ * Capped, and deliberately off the render path: each resume can download five
+ * assets, and returning to a pile of stuck twins should not stall the roster.
+ */
+async function resumePending() {
+  const pending = cachedTalents.filter((talent) => talent.status === "pending").slice(0, RESUME_LIMIT);
+  if (!pending.length) return;
+
+  const results = await Promise.all(pending.map(async (talent) => {
+    try {
+      const status = await getTalentStatus(talent.id);
+      return status.state !== "running";
+    } catch {
+      return false; // still pending; the next visit tries again
+    }
+  }));
+
+  // Re-read rather than merging the full record into the roster projection.
+  if (results.some(Boolean)) renderRoster();
+}
 
 export async function renderRoster() {
   const gallery = document.getElementById("gallery");
@@ -23,6 +53,7 @@ export async function renderRoster() {
   cachedTalents = talents;
   statTwins.textContent = String(talents.length);
   renderGallery();
+  resumePending();
 
   if (!queueUnsubscribe) {
     queueUnsubscribe = onQueueChange(() => {
@@ -30,6 +61,15 @@ export async function renderRoster() {
       if (view && !view.hidden) renderGallery();
     });
   }
+}
+
+/** The reason a twin is not simply finished, or its date when it is. */
+function rosterSubtitle(talent) {
+  if (talent.status === "failed") return talent.error || "Generation failed.";
+  if (talent.status === "pending") return "Still rendering...";
+  if (talent.status === "cancelled") return "Cancelled.";
+  if (talent.missingAssets?.length) return `Missing ${talent.missingAssets.join(", ")}`;
+  return new Date(talent.createdAt).toLocaleDateString();
 }
 
 function renderGallery() {
@@ -72,11 +112,11 @@ function renderGallery() {
               : `<span class="ph"><svg class="ic" style="width:22px;height:22px"><use href="#i-image"/></svg>9:16</span>`
           }
         </div>
-        <span class="pill mint">Saved</span>
+        <span class="pill ${talentState(talent).cls}">${talentState(talent).spin ? '<span class="spin"></span>' : ""}${talentState(talent).label}</span>
         <button type="button" class="iconbtn del-btn" aria-label="Delete ${escapeHtml(talent.name)}" title="Delete"><svg class="ic" style="width:15px;height:15px"><use href="#i-trash"/></svg></button>
         <span class="hint"><svg class="ic" style="width:14px;height:14px"><use href="#i-right"/></svg> View twin</span>
       </div>
-      <div class="tmeta"><div class="tn">${escapeHtml(talent.name)}</div><div class="ts">${new Date(talent.createdAt).toLocaleDateString()}</div></div>
+      <div class="tmeta"><div class="tn">${escapeHtml(talent.name)}</div><div class="ts" title="${escapeHtml(talent.error || "")}">${escapeHtml(rosterSubtitle(talent))}</div></div>
     `;
     card.addEventListener("click", () => goToTalent(talent.id));
     card.addEventListener("keydown", (event) => {

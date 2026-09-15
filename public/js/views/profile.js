@@ -1,5 +1,5 @@
 import { getTalent, deleteTalent, generateVoiceSample } from "../api.js";
-import { escapeHtml, showToast } from "../util.js";
+import { escapeHtml, showToast, talentState } from "../util.js";
 import { goToRoster } from "../router.js";
 import { takePendingVoiceAudio } from "../pendingAudio.js";
 import { renderAudioPreview } from "../audioPreview.js";
@@ -160,6 +160,17 @@ export async function renderProfile(id) {
 
   currentTalent = talent;
   document.getElementById("pfName").textContent = talent.name;
+
+  // The reason a twin failed or came back partial was stored but never shown
+  // anywhere, so a broken twin looked identical to a finished one.
+  const state = talentState(talent);
+  const statusEl = document.getElementById("pfStatus");
+  statusEl.className = `pill ${state.cls}`;
+  statusEl.textContent = state.label;
+  const noteColour = talent.status === "failed" ? "var(--rose)" : "var(--amber)";
+  document.getElementById("pfNote").innerHTML = talent.error
+    ? `<div class="review-note" style="border-color:${noteColour};color:${noteColour}">${escapeHtml(talent.error)}</div>`
+    : "";
 
   const refs = talent.references ?? [];
   document.getElementById("pfRefs").innerHTML = refs.length
