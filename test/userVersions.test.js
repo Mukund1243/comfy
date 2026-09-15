@@ -55,8 +55,8 @@ test("walks past a full batch", async () => {
 test("probes the first batch concurrently, not one at a time", async () => {
   const { readAt, reads } = reader(new Set([1]));
   await newestVersion(readAt, opts);
-  // All 8 of the first batch are requested before any result is acted on.
-  assert.deepEqual(reads.slice(0, 8), [1, 2, 3, 4, 5, 6, 7, 8]);
+  // The whole first window is requested before any result is acted on.
+  assert.deepEqual(reads.slice(0, 4), [1, 2, 3, 4]);
 });
 
 test("returns null when no version exists", async () => {
@@ -68,4 +68,17 @@ test("stops at maxProbed instead of running away", async () => {
   const existing = new Set(Array.from({ length: 100 }, (_, i) => i + 1));
   const { readAt } = reader(existing);
   assert.equal((await newestVersion(readAt, opts)).version, 40);
+});
+
+test("a gap in the last slot of a window is still not the end", async () => {
+  // The window ends exactly on the invisible version, so contiguity inside the
+  // window proves nothing -- only looking past the gap does.
+  const { readAt } = reader(new Set([1, 2, 3, 4, 5]), new Set([4]));
+  assert.equal((await newestVersion(readAt, opts)).version, 5);
+});
+
+test("a normal read costs one window plus one confirmation", async () => {
+  const { readAt, reads } = reader(new Set([1, 2, 3]));
+  await newestVersion(readAt, opts);
+  assert.ok(reads.length <= 8, `expected a small number of probes, got ${reads.length}`);
 });
