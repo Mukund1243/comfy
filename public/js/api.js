@@ -125,6 +125,7 @@ export async function logout() {
   return parseJson(response);
 }
 
+/** Returns { user, warning }. A rejected key throws with the reason. */
 export async function updateApiKey(apiKey) {
   const response = await fetch("/api/account/api-key", {
     method: "PUT",
@@ -132,5 +133,5 @@ export async function updateApiKey(apiKey) {
     body: JSON.stringify({ apiKey }),
   });
   const payload = await parseJson(response);
-  return payload.user;
+  return { user: payload.user, warning: payload.warning };
 }

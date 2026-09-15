@@ -139,11 +139,22 @@ function sendJson(res, data, status = 200, headers = {}) {
   send(res, status, data, headers);
 }
 
+/**
+ * Enough of the key to compare against the one in your password manager,
+ * never enough to use. This is how a stale stored key is told apart from a
+ * genuinely wrong one without anybody pasting a secret into a chat or a ticket.
+ */
+function keyFingerprint(key) {
+  if (!key) return null;
+  return `${key.slice(0, 12)}…${key.slice(-4)} (${key.length} chars)`;
+}
+
 function publicUser(user) {
   return {
     id: user.id,
     email: user.email,
     hasApiKey: Boolean(user.comfyApiKey),
+    keyFingerprint: keyFingerprint(user.comfyApiKey),
   };
 }
 
@@ -313,7 +324,9 @@ async function uploadImage(file, apiKey) {
   });
 
   const body = await readResponse(response);
-  if (!response.ok) throw new Error(`Upload failed: ${body}`);
+  if (!response.ok) {
+    throw comfyError(response.status, body, "image upload");
+  }
 
   const data = JSON.parse(body);
   return {
@@ -347,7 +360,9 @@ async function submitWorkflow(workflow, apiKey) {
     }),
   });
   const body = await readResponse(response);
-  if (!response.ok) throw new Error(`Workflow submit failed: ${body}`);
+  if (!response.ok) {
+    throw comfyError(response.status, body, "workflow submit");
+  }
   const data = JSON.parse(body);
   return data.prompt_id;
 }
@@ -384,7 +399,9 @@ function describeJobError(job) {
 async function comfyGet(path, apiKey) {
   const response = await fetch(`${COMFYUI_ENDPOINT}${path}`, { headers: { "X-API-Key": apiKey } });
   const body = await readResponse(response);
-  if (!response.ok) throw new Error(`Comfy Cloud ${path} failed (${response.status}): ${body.slice(0, 200)}`);
+  if (!response.ok) {
+    throw comfyError(response.status, body, path);
+  }
   return body ? JSON.parse(body) : null;
 }
 
@@ -432,6 +449,89 @@ function delay(ms) {
 
 async function readResponse(response) {
   return await response.text();
+}
+
+/**
+ * Turns a Comfy Cloud failure into something a user can act on.
+ *
+ * The raw body was being sent straight to the browser, so a rejected key showed
+ * up in the wizard as `{"code":"UNAUTHORIZED","message":"Unauthorized"}`, which
+ * says nothing about what to do. The detail still goes to the server log.
+ */
+function describeComfyError(status, body, context) {
+  console.error(`Comfy Cloud ${context} failed (${status}):`, String(body).slice(0, 500));
+
+  if (status === 401 || status === 403) {
+    return "Comfy Cloud rejected your API key. Open the account menu (top right) and re-save it — "
+      + "copy the whole key from platform.comfy.org/profile/api-keys, and check your Comfy Cloud "
+      + "subscription is active.";
+  }
+  if (status === 402) {
+    return "Your Comfy Cloud account is out of credits. Use Add credits in the header, then try again.";
+  }
+  if (status === 429) {
+    return "Comfy Cloud is rate limiting this account. Wait a moment and try again.";
+  }
+  if (status >= 500) {
+    return "Comfy Cloud is not responding right now. Try again shortly.";
+  }
+  return `Comfy Cloud could not process this request (${status}).`;
+}
+
+/** An explicit rejection of the key, as opposed to any other Comfy failure. */
+function isKeyRejection(status) {
+  return status === 401 || status === 403;
+}
+
+const KEY_CHECK_PATH = "/api/queue";
+const KEY_CHECK_TIMEOUT_MS = 8000;
+
+/**
+ * Checks a key with Comfy Cloud before it is stored.
+ *
+ * Without this the key was accepted unconditionally, so a wrong one was only
+ * discovered at the end of the wizard as an opaque UNAUTHORIZED. /api/queue is
+ * the cheapest authenticated GET: no path parameters, no body, ~0.5s.
+ *
+ * Deliberately fails OPEN. Only an explicit rejection blocks the save; a
+ * timeout, an outage, or any unexpected status stores the key with a warning,
+ * because Comfy being unreachable must not stop someone saving a key they know
+ * is good.
+ */
+async function verifyComfyKey(apiKey) {
+  try {
+    const response = await fetch(`${COMFYUI_ENDPOINT}${KEY_CHECK_PATH}`, {
+      headers: { "X-API-Key": apiKey },
+      signal: AbortSignal.timeout(KEY_CHECK_TIMEOUT_MS),
+    });
+
+    if (isKeyRejection(response.status)) {
+      const body = await readResponse(response).catch(() => "");
+      return { ok: false, message: describeComfyError(response.status, body, "key check") };
+    }
+    if (response.status === 402) {
+      return { ok: true, warning: "Key saved, but your Comfy Cloud account has no credits." };
+    }
+    return { ok: true };
+  } catch (error) {
+    console.warn("Could not verify the API key with Comfy Cloud:", error.message);
+    return { ok: true, warning: "Key saved, but Comfy Cloud could not be reached to check it." };
+  }
+}
+
+/**
+ * Builds the error thrown for a Comfy failure.
+ *
+ * Comfy's status is deliberately NOT reused as our own: a 401 from us means the
+ * caller's session is invalid, which is a different thing from Comfy rejecting
+ * the account's API key. Anything the user can fix answers 400; an upstream
+ * outage answers 502. The original status rides along for callers that need it.
+ */
+function comfyError(status, body, context) {
+  const error = new Error(describeComfyError(status, body, context));
+  error.comfyStatus = status;
+  error.status = status >= 500 || status === 429 ? 502 : 400;
+  return error;
 }
 
 function setInput(workflow, nodeId, key, value) {
@@ -581,7 +681,9 @@ async function downloadComfyAsset(filename, subfolder, type, apiKey) {
   const response = await fetch(`${COMFYUI_ENDPOINT}/api/view?${params.toString()}`, {
     headers: { "X-API-Key": apiKey },
   });
-  if (!response.ok) throw new Error(`Failed to download asset ${filename}: ${response.status}`);
+  if (!response.ok) {
+    throw comfyError(response.status, "", `asset download ${filename}`);
+  }
   return Buffer.from(await response.arrayBuffer());
 }
 
@@ -742,6 +844,27 @@ async function resolveApiKey(user) {
   return null;
 }
 
+/**
+ * Runs a Comfy call and, if the key is rejected, re-reads the account once and
+ * retries with whatever key is newest.
+ *
+ * resolveApiKey believes any key it is handed, but a stale read can hand it a
+ * key the user has since replaced. Rather than failing the user's generation on
+ * a key they already fixed, confirm against storage before giving up.
+ */
+async function withFreshKeyRetry(user, apiKey, run) {
+  try {
+    return await run(apiKey);
+  } catch (error) {
+    if (!isKeyRejection(error?.comfyStatus)) throw error;
+    const fresh = await getUserById(user.id);
+    const newest = fresh?.comfyApiKey;
+    if (!newest || newest === apiKey) throw error;
+    console.warn("Comfy rejected the key in hand; retrying with the newest stored key.");
+    return await run(newest);
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -850,8 +973,21 @@ const server = http.createServer(async (req, res) => {
       if (!user) return;
       const body = await readJsonBody(req);
       const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
+
+      // Clearing the key needs no check; anything else is verified before it is
+      // stored, so a bad key is caught here instead of mid-generation.
+      let warning;
+      if (apiKey) {
+        const check = await verifyComfyKey(apiKey);
+        if (!check.ok) {
+          sendJson(res, { error: check.message }, 400);
+          return;
+        }
+        warning = check.warning;
+      }
+
       const updated = await updateApiKey(user.id, apiKey);
-      sendJson(res, { user: publicUser(updated) });
+      sendJson(res, { user: publicUser(updated), warning });
       return;
     }
 
@@ -921,10 +1057,9 @@ const server = http.createServer(async (req, res) => {
           return;
         }
 
-        const result = await submitComfyGeneration(
-          confirmedKey,
-          normalizeBody(await readJsonBody(req)),
-        );
+        const normalized = normalizeBody(await readJsonBody(req));
+        const result = await withFreshKeyRetry(user, confirmedKey, (key) =>
+          submitComfyGeneration(key, normalized));
 
         sendJson(res, {
           promptId: result.promptId,
@@ -968,7 +1103,8 @@ const server = http.createServer(async (req, res) => {
         let voiceAssets = {};
         if (body.audio) {
           const audioFile = decodeAudioFile(body.audio);
-          const { asset } = await runVoiceCloning(apiKey, name, audioFile);
+          const { asset } = await withFreshKeyRetry(user, apiKey, (key) =>
+            runVoiceCloning(key, name, audioFile));
           const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, apiKey);
           const ext = extname(asset.filename).toLowerCase() || ".mp3";
           const stored = await storeTalentFile(
@@ -982,7 +1118,8 @@ const server = http.createServer(async (req, res) => {
 
         // Submit only. The render runs for 3-11 minutes, so the request returns
         // a pending talent and the client polls /api/talents/:id/status.
-        const result = await submitComfyGeneration(apiKey, body);
+        const result = await withFreshKeyRetry(user, apiKey, (key) =>
+          submitComfyGeneration(key, body));
 
         // References are stored now, while their bytes are still in hand; the
         // finalize step runs in a later request that no longer has them.
@@ -1064,7 +1201,8 @@ const server = http.createServer(async (req, res) => {
         }
         const audioFile = decodeAudioFile(body.audio);
 
-        const { asset } = await runVoiceCloning(confirmedKey, talent.name, audioFile);
+        const { asset } = await withFreshKeyRetry(user, confirmedKey, (key) =>
+          runVoiceCloning(key, talent.name, audioFile));
         const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
 
         // Blob-backed, like every other talent asset: the local disk is
@@ -1102,7 +1240,8 @@ const server = http.createServer(async (req, res) => {
         }
         const audioFile = decodeAudioFile(body.audio);
 
-        const { asset } = await runVoiceCloning(confirmedKey, name, audioFile);
+        const { asset } = await withFreshKeyRetry(user, confirmedKey, (key) =>
+          runVoiceCloning(key, name, audioFile));
         const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
         const ext = extname(asset.filename).toLowerCase();
         const contentType = ext === ".wav" ? "audio/wav" : "audio/mpeg";

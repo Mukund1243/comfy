@@ -83,7 +83,11 @@ function applyKeyStatus() {
   if (!user) return;
   emailHost.textContent = user.email;
   status.className = `usermenu-key-status pill ${user.hasApiKey ? "mint" : "amber"}`;
-  status.textContent = user.hasApiKey ? "API key connected" : "No API key set yet";
+  // The fingerprint is what the server actually holds, so a key that looks
+  // saved but keeps being rejected can be compared without revealing it.
+  status.textContent = user.hasApiKey
+    ? `API key connected — ${user.keyFingerprint ?? ""}`.trim().replace(/—$/, "")
+    : "No API key set yet";
 }
 
 function initUserMenu() {
@@ -104,12 +108,15 @@ function initUserMenu() {
   keySave.addEventListener("click", async () => {
     keySave.disabled = true;
     try {
-      const updated = await updateApiKey(keyInput.value.trim());
-      setCurrentUser(updated);
+      const { user, warning } = await updateApiKey(keyInput.value.trim());
+      setCurrentUser(user);
       keyInput.value = "";
       applyKeyStatus();
       initStatus();
-      showToast("API key saved.");
+      // The key is now checked with Comfy before it is stored, so a warning
+      // means it saved but something still needs attention (credits, or Comfy
+      // being unreachable to verify it).
+      showToast(warning || "API key saved.", Boolean(warning));
     } catch (error) {
       showToast(error.message, true);
     } finally {
