@@ -825,7 +825,10 @@ const wardrobeGroups = [
   },
 ];
 
-const API_KEY_RECHECK_DELAYS_MS = [400, 800, 1200];
+// One short retry, not a ladder. The ladder existed to paper over stale reads
+// from readUserWithVersion, which now confirms the end of the version list
+// itself -- paying for that twice cost ~2.4s on every keyless request.
+const API_KEY_RECHECK_DELAYS_MS = [500];
 
 /**
  * Blob is not read-your-write consistent: a key saved a second ago can be
