@@ -34,18 +34,30 @@ export function totalBytes(files) {
   return files.reduce((sum, file) => sum + (file?.size || 0), 0);
 }
 
-/** Steps down through UPLOAD_STEPS until the whole batch fits the budget. */
-export async function prepareUploads(files) {
+/**
+ * Steps down through UPLOAD_STEPS until the whole batch fits the budget.
+ *
+ * `reservedBytes` is anything else riding in the same request -- in practice the
+ * voice sample, which cannot go through this ladder without being corrupted.
+ * Budgeting images alone let the total exceed Vercel's body limit and answered
+ * 413, so the reservation is what keeps one enforced total rather than two
+ * independent ones.
+ */
+export async function prepareUploads(files, reservedBytes = 0) {
+  const budget = MAX_TOTAL_UPLOAD_BYTES - reservedBytes;
   let prepared = null;
 
   for (const step of UPLOAD_STEPS) {
     prepared = await Promise.all(files.map((file) => shrinkImage(file, step.edge, step.quality)));
-    if (totalBytes(prepared) <= MAX_TOTAL_UPLOAD_BYTES) return prepared;
+    if (totalBytes(prepared) <= budget) return prepared;
   }
 
-  const mb = (totalBytes(prepared) / 1024 / 1024).toFixed(1);
+  const mb = (n) => (n / 1024 / 1024).toFixed(1);
+  const alsoAudio = reservedBytes > 0 ? ` plus a ${mb(reservedBytes)} MB voice sample` : "";
   throw new Error(
-    `Images still total ${mb} MB after compression, over the ${Math.round(MAX_TOTAL_UPLOAD_BYTES / 1024 / 1024 * 10) / 10} MB upload limit. Try simpler or smaller images.`,
+    `Images total ${mb(totalBytes(prepared))} MB after compression${alsoAudio}, over the `
+    + `${mb(MAX_TOTAL_UPLOAD_BYTES)} MB upload limit. Try simpler or smaller images`
+    + `${reservedBytes > 0 ? ", or a shorter voice sample" : ""}.`,
   );
 }
 
@@ -68,7 +80,7 @@ export function toBase64Image(file) {
 }
 
 /** Downscales, then encodes, a batch of files ready for the JSON body. */
-export async function encodeForUpload(files) {
-  const prepared = await prepareUploads(files);
+export async function encodeForUpload(files, reservedBytes = 0) {
+  const prepared = await prepareUploads(files, reservedBytes);
   return Promise.all(prepared.map(toBase64Image));
 }

@@ -18,7 +18,7 @@ async function parseJson(response) {
       || text.trim().split("\n").find(Boolean)
       || `Request failed (${response.status})`;
     const hint = !payload && (response.status === 503 || response.status === 413)
-      ? " (the upload was most likely too large — try smaller reference images)"
+      ? " (the upload was too large — a long or high-quality voice sample is the usual cause, then the reference photos)"
       : "";
     throw new Error(`${String(detail).slice(0, 180)}${hint}`);
   }

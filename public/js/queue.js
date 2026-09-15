@@ -95,10 +95,12 @@ async function processQueue() {
     const { payload } = next;
     const sourceFiles = [...payload.referenceFiles];
     if (payload.clientOutfitFile) sourceFiles.push(payload.clientOutfitFile);
-    const encoded = await encodeForUpload(sourceFiles);
-    // Audio is encoded on its own: encodeForUpload downscales images, which
-    // would corrupt an audio file.
+    // Audio first, and encoded on its own -- encodeForUpload downscales images,
+    // which would corrupt it. Its size is then reserved out of the image budget
+    // so the two together stay inside one limit; budgeting images alone is what
+    // let the request exceed Vercel's body limit and answer 413.
     const audio = payload.voiceFile ? await toBase64Image(payload.voiceFile) : null;
+    const encoded = await encodeForUpload(sourceFiles, payload.voiceFile?.size ?? 0);
 
     const pending = await createTalent({
       name: payload.name,

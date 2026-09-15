@@ -139,8 +139,10 @@ export async function renderProfile(id) {
     const dt = new DataTransfer();
     dt.items.add(pendingAudio);
     voiceAudioInput.files = dt.files;
+    // Assigning .files fires no change event, so the input's own handler never
+    // runs and this file would be sent at its original rate. Normalise it here.
+    prepareVoiceUpload(voiceAudioInput).then((prepared) => showVoicePreview(prepared ?? pendingAudio));
     document.getElementById("pfVoiceStatus").innerHTML = `<div class="review-note">Voice sample carried over from intake — ready to generate.</div>`;
-    showVoicePreview(pendingAudio);
   } else {
     voiceAudioInput.value = "";
     showVoicePreview(null);

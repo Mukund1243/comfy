@@ -2,27 +2,68 @@ import { showToast } from "./util.js";
 
 const MAX_DURATION_SEC = 15;
 
+// Speech, not music. The clip only has to carry a voice, and the whole request
+// -- four photos and this -- has to fit Vercel's 4.5 MB body limit. At the
+// source rate a 15s stereo 44.1kHz clip is 2.6 MB of WAV before base64 inflates
+// it by a third, which on its own pushed real uploads over the limit and
+// answered "Request Entity Too Large".
+const TARGET_SAMPLE_RATE = 16000;
+
+/**
+ * Downmixes to mono and resamples; OfflineAudioContext does both on render.
+ * Returns null where it is unavailable (older Safari) so the caller can fall
+ * back to plain trimming rather than rejecting the sample outright.
+ */
+async function toMonoSpeechBuffer(audioBuffer, seconds) {
+  const Offline = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  if (!Offline) return null;
+  try {
+    const length = Math.max(1, Math.ceil(seconds * TARGET_SAMPLE_RATE));
+    const offline = new Offline(1, length, TARGET_SAMPLE_RATE);
+    const source = offline.createBufferSource();
+    source.buffer = audioBuffer;
+    source.connect(offline.destination);
+    source.start();
+    return await offline.startRendering();
+  } catch (error) {
+    console.warn("Could not resample the voice sample:", error);
+    return null;
+  }
+}
+
+/** Plain trim at the source rate, for when resampling is unavailable. */
+function trimAtSourceRate(ctx, audioBuffer, seconds) {
+  const length = Math.floor(seconds * audioBuffer.sampleRate);
+  const out = ctx.createBuffer(audioBuffer.numberOfChannels, length, audioBuffer.sampleRate);
+  for (let ch = 0; ch < audioBuffer.numberOfChannels; ch += 1) {
+    out.copyToChannel(audioBuffer.getChannelData(ch).subarray(0, length), ch);
+  }
+  return out;
+}
+
 async function trimAudioTo15s(file) {
   const arrayBuffer = await file.arrayBuffer();
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const ctx = new AudioCtx();
   try {
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-    if (audioBuffer.duration <= MAX_DURATION_SEC) {
-      return { file, trimmed: false };
-    }
+    const trimmed = audioBuffer.duration > MAX_DURATION_SEC;
+    const seconds = Math.min(audioBuffer.duration, MAX_DURATION_SEC);
 
-    const sampleRate = audioBuffer.sampleRate;
-    const trimmedLength = Math.floor(MAX_DURATION_SEC * sampleRate);
-    const trimmedBuffer = ctx.createBuffer(audioBuffer.numberOfChannels, trimmedLength, sampleRate);
-    for (let ch = 0; ch < audioBuffer.numberOfChannels; ch += 1) {
-      trimmedBuffer.copyToChannel(audioBuffer.getChannelData(ch).subarray(0, trimmedLength), ch);
-    }
+    const speech = (await toMonoSpeechBuffer(audioBuffer, seconds))
+      ?? (trimmed ? trimAtSourceRate(ctx, audioBuffer, seconds) : null);
+    // Nothing to do: cannot resample and nothing to cut.
+    if (!speech) return { file, trimmed: false };
 
-    const wavBlob = encodeWav(trimmedBuffer);
+    const wavBlob = encodeWav(speech);
     const baseName = file.name.replace(/\.[^.]+$/, "");
-    const trimmedFile = new File([wavBlob], `${baseName}-15s.wav`, { type: "audio/wav" });
-    return { file: trimmedFile, trimmed: true };
+    const suffix = trimmed ? "-15s" : "-voice";
+    const converted = new File([wavBlob], `${baseName}${suffix}.wav`, { type: "audio/wav" });
+
+    // An already-compressed upload (mp3/m4a) can be smaller than any WAV, so
+    // only take the conversion when it actually helps and nothing was cut.
+    if (!trimmed && file.size <= converted.size) return { file, trimmed: false };
+    return { file: converted, trimmed };
   } finally {
     ctx.close();
   }
@@ -86,12 +127,20 @@ async function prepareVoiceUpload(input) {
 
   try {
     const { file, trimmed } = await trimAudioTo15s(rawFile);
-    if (trimmed) {
+
+    // Swap whenever the file changed, not only when it was trimmed. Every
+    // consumer reads input.files, so a downsample that is not written back here
+    // is simply discarded -- which is how full-rate stereo clips under 15s were
+    // still reaching the request and pushing it past Vercel's body limit.
+    if (file !== rawFile) {
       const transfer = new DataTransfer();
       transfer.items.add(file);
       input.files = transfer.files;
-      showToast(`Voice sample trimmed to the first ${MAX_DURATION_SEC} seconds.`);
     }
+
+    // Only trimming is worth telling the user about; the format change is not
+    // something they chose or need to act on.
+    if (trimmed) showToast(`Voice sample trimmed to the first ${MAX_DURATION_SEC} seconds.`);
     return file;
   } catch (error) {
     console.warn("Could not trim voice sample:", error);
@@ -100,4 +149,4 @@ async function prepareVoiceUpload(input) {
   }
 }
 
-export { trimAudioTo15s, prepareVoiceUpload, MAX_DURATION_SEC };
+export { trimAudioTo15s, prepareVoiceUpload, encodeWav, MAX_DURATION_SEC, TARGET_SAMPLE_RATE };
