@@ -17,6 +17,14 @@ export function showToast(message, isError = false) {
   const msg = document.getElementById("toastMsg");
   if (!toast || !msg) return;
   msg.textContent = message;
+  // The icon was a hardcoded green tick, so a failure read as a success at a
+  // glance -- a red-bordered "rejected your API key" toast with a check on it.
+  const icon = document.getElementById("toastIcon");
+  const use = document.getElementById("toastIconUse");
+  if (icon && use) {
+    icon.style.color = isError ? "var(--rose)" : "var(--mint)";
+    use.setAttribute("href", isError ? "#i-x" : "#i-check");
+  }
   toast.classList.toggle("bad", Boolean(isError));
   toast.classList.add("show");
   clearTimeout(toastTimer);
