@@ -65,22 +65,22 @@ export async function deleteTalent(id) {
   return parseJson(response);
 }
 
-export async function generateVoiceSample(talentId, audioEntry) {
+export async function generateVoiceSample(talentId, audioEntry, script, trimDuration) {
   const response = await fetch(`/api/talents/${encodeURIComponent(talentId)}/voice`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ audio: audioEntry }),
+    body: JSON.stringify({ audio: audioEntry, voiceScript: script, voiceTrimDuration: trimDuration }),
   });
   const payload = await parseJson(response);
   return payload.talent;
 }
 
 /** Returns the cloned audio as a Blob. Sends base64 JSON: multipart 503s on Vercel. */
-export async function previewVoiceSample(name, audioEntry) {
+export async function previewVoiceSample(script, audioEntry, trimDuration) {
   const response = await fetch("/api/voice-preview", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, audio: audioEntry }),
+    body: JSON.stringify({ voiceScript: script, audio: audioEntry, voiceTrimDuration: trimDuration }),
   });
   if (!response.ok) {
     // The error path answers JSON; reuse parseJson so 413/503 text pages still read well.

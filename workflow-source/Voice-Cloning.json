@@ -1,57 +1,43 @@
 {
-  "1": {
+  "8": {
     "inputs": {
-      "text": "Hi, I am Zel digital twin, created with Proxifai.",
-      "stability": 0.5,
-      "apply_text_normalization": "on",
-      "model": "eleven_v3",
+      "audio": "e5108e147444e2988f9b523a9237f9170e2e86251a89cb25c4e003ebd7de4a63.wav"
+    },
+    "class_type": "LoadAudio",
+    "_meta": {
+      "title": "Load Audio"
+    }
+  },
+  "9": {
+    "inputs": {
+      "text": [
+        "12",
+        0
+      ],
+      "model": "s2.1-pro",
+      "model.temperature": 0.7,
+      "model.top_p": 0.5,
       "model.speed": 1,
-      "model.similarity_boost": 0.75,
-      "language_code": "",
-      "seed": 1,
-      "output_format": "mp3_44100_192",
-      "voice": [
-        "3",
+      "model.volume": 1.5,
+      "model.normalize": true,
+      "seed": 2130452791,
+      "model.voices.voice0": [
+        "11",
         0
       ]
     },
-    "class_type": "ElevenLabsTextToSpeech",
+    "class_type": "FishAudioTextToSpeech",
     "_meta": {
-      "title": "ElevenLabs Text to Speech"
+      "title": "Fish Audio Text to Speech"
     }
   },
-  "3": {
+  "10": {
     "inputs": {
-      "remove_background_noise": true,
-      "files.audio0": [
-        "8",
-        0
-      ]
-    },
-    "class_type": "ElevenLabsInstantVoiceClone",
-    "_meta": {
-      "title": "ElevenLabs Instant Voice Clone"
-    }
-  },
-  "4": {
-    "inputs": {
-      "audio": [
-        "1",
-        0
-      ]
-    },
-    "class_type": "PreviewAudio",
-    "_meta": {
-      "title": "Preview Audio"
-    }
-  },
-  "5": {
-    "inputs": {
-      "filename_prefix": "audio/ComfyUI",
+      "filename_prefix": "audio/Fish_audio_t2s",
       "format": "mp3",
       "format.quality": "V0",
       "audio": [
-        "1",
+        "9",
         0
       ]
     },
@@ -60,13 +46,40 @@
       "title": "Save Audio (Advanced)"
     }
   },
-  "8": {
+  "11": {
     "inputs": {
-      "audio": "5b5c537c4c9c170fd46efb130c4c67c0d281bdcf77eac22c1d120a9bfa855654.wav"
+      "enhance_audio_quality": true,
+      "files.audio0": [
+        "18",
+        0
+      ]
     },
-    "class_type": "LoadAudio",
+    "class_type": "FishAudioInstantVoiceClone",
     "_meta": {
-      "title": "Load Audio"
+      "title": "Fish Audio Instant Voice Clone"
+    }
+  },
+  "12": {
+    "inputs": {
+      "text1": ""
+    },
+    "class_type": "TextBox1",
+    "_meta": {
+      "title": "Prompt"
+    }
+  },
+  "18": {
+    "inputs": {
+      "start_index": 0,
+      "duration": 60,
+      "audio": [
+        "8",
+        0
+      ]
+    },
+    "class_type": "TrimAudioDuration",
+    "_meta": {
+      "title": "Trim Audio Duration"
     }
   }
 }

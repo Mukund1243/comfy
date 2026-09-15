@@ -41,6 +41,7 @@ let cancelRequested = false;
 let voiceAudioCleanup = null;
 let voiceTestCleanup = null;
 let voiceTesting = false;
+let voiceSourceFile = null;
 
 function q(id) {
   return document.getElementById(id);
@@ -64,6 +65,8 @@ function bindOnce() {
     twinEyes: q("twinEyes"),
     twinHair: q("twinHair"),
     twinVoiceAudio: q("twinVoiceAudio"),
+    twinVoiceScript: q("twinVoiceScript"),
+    twinVoiceTrimDuration: q("twinVoiceTrimDuration"),
     twinVoiceTestBtn: q("twinVoiceTestBtn"),
     twinVoiceTestResult: q("twinVoiceTestResult"),
     fileInputPool: q("fileInputPool"),
@@ -88,26 +91,32 @@ function bindOnce() {
     els.fileInputPool.appendChild(input);
   }
 
-  els.twinVoiceAudio.addEventListener("change", async () => {
-    const file = await prepareVoiceUpload(els.twinVoiceAudio);
-    if (voiceAudioCleanup) voiceAudioCleanup();
-    voiceAudioCleanup = renderAudioPreview(q("twinVoiceAudioPreview"), file);
-    updateVoiceTestButton();
+  els.twinVoiceAudio.addEventListener("change", () => {
+    // Keep the untouched pick: the reference length can change afterwards, and
+    // a clip already cut to 30s cannot be grown back to 60s.
+    voiceSourceFile = els.twinVoiceAudio.files?.[0] ?? null;
+    refreshVoiceSample();
   });
 
-  els.twinName.addEventListener("input", updateVoiceTestButton);
+  els.twinVoiceTrimDuration.addEventListener("change", refreshVoiceSample);
+
+  els.twinVoiceScript.addEventListener("input", updateVoiceTestButton);
 
   els.twinVoiceTestBtn.addEventListener("click", async () => {
-    const name = els.twinName.value.trim();
+    const script = els.twinVoiceScript.value.trim();
     const audioFile = els.twinVoiceAudio.files?.[0];
-    if (!name || !audioFile || voiceTesting) return;
+    if (!script || !audioFile || voiceTesting) return;
 
     voiceTesting = true;
     updateVoiceTestButton();
     els.twinVoiceTestResult.innerHTML = `<div class="review-note"><span class="spin"></span> Testing voice clone...</div>`;
 
     try {
-      const blob = await previewVoiceSample(name, await toBase64Image(audioFile));
+      const blob = await previewVoiceSample(
+        script,
+        await toBase64Image(audioFile),
+        els.twinVoiceTrimDuration.value,
+      );
       const resultFile = new File([blob], "voice-test.mp3", { type: blob.type || "audio/mpeg" });
       if (voiceTestCleanup) voiceTestCleanup();
       voiceTestCleanup = renderAudioPreview(els.twinVoiceTestResult, resultFile);
@@ -145,10 +154,32 @@ function bindOnce() {
   });
 }
 
+/**
+ * Re-derives the upload from the file the user actually picked. Runs on both
+ * the file change and the reference-length change, because the prepared clip is
+ * cut to the selected length and a shorter one cannot be grown back.
+ */
+async function refreshVoiceSample() {
+  if (!voiceSourceFile) {
+    if (voiceAudioCleanup) voiceAudioCleanup();
+    voiceAudioCleanup = null;
+    q("twinVoiceAudioPreview").innerHTML = "";
+    updateVoiceTestButton();
+    return;
+  }
+  const file = await prepareVoiceUpload(els.twinVoiceAudio, {
+    maxSeconds: Number(els.twinVoiceTrimDuration.value),
+    sourceFile: voiceSourceFile,
+  });
+  if (voiceAudioCleanup) voiceAudioCleanup();
+  voiceAudioCleanup = renderAudioPreview(q("twinVoiceAudioPreview"), file);
+  updateVoiceTestButton();
+}
+
 function updateVoiceTestButton() {
-  const hasName = Boolean(els.twinName.value.trim());
+  const hasScript = Boolean(els.twinVoiceScript.value.trim());
   const hasAudio = Boolean(els.twinVoiceAudio.files?.[0]);
-  els.twinVoiceTestBtn.disabled = voiceTesting || !hasName || !hasAudio;
+  els.twinVoiceTestBtn.disabled = voiceTesting || !hasScript || !hasAudio;
   els.twinVoiceTestBtn.textContent = voiceTesting ? "Testing..." : "Test voice";
 }
 
@@ -253,6 +284,10 @@ function validateStage(i) {
       showToast("Please upload all 4 reference photos.", true);
       return false;
     }
+    if (els.twinVoiceAudio.files?.[0] && !els.twinVoiceScript.value.trim()) {
+      showToast("Please write a voice script for the audio sample to say.", true);
+      return false;
+    }
   }
   return true;
 }
@@ -300,8 +335,9 @@ function startGeneration() {
     referenceFiles: references.slice(0, 4).map((ref) => ref.file),
     clientOutfitFile: wardrobeController.getClientOutfitFile(),
     voiceFile: els.twinVoiceAudio.files?.[0] ?? null,
+    voiceScript: els.twinVoiceScript.value.trim(),
+    voiceTrimDuration: els.twinVoiceTrimDuration.value,
   };
-
   cancelRequested = false;
   currentJobTalent = null;
   currentJobError = null;
@@ -380,6 +416,9 @@ export function openPipeline() {
   els.twinEyes.value = "";
   els.twinHair.value = "";
   els.twinVoiceAudio.value = "";
+  els.twinVoiceScript.value = "";
+  els.twinVoiceTrimDuration.value = "60";
+  voiceSourceFile = null;
   if (voiceAudioCleanup) voiceAudioCleanup();
   voiceAudioCleanup = null;
   q("twinVoiceAudioPreview").innerHTML = "";

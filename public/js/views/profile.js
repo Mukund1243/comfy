@@ -16,6 +16,7 @@ const OUTPUT_ORDER = [
 let bound = false;
 let currentTalent = null;
 let voiceAudioCleanup = null;
+let pfVoiceSourceFile = null;
 
 function bindOnce() {
   if (bound) return;
@@ -56,9 +57,12 @@ function bindOnce() {
     });
   }
 
-  document.getElementById("pfVoiceAudio").addEventListener("change", async () => {
-    showVoicePreview(await prepareVoiceUpload(document.getElementById("pfVoiceAudio")));
+  document.getElementById("pfVoiceAudio").addEventListener("change", () => {
+    pfVoiceSourceFile = document.getElementById("pfVoiceAudio").files?.[0] ?? null;
+    refreshPfVoiceSample();
   });
+
+  document.getElementById("pfVoiceTrimDuration").addEventListener("change", refreshPfVoiceSample);
 
   document.getElementById("pfVoiceGenerate").addEventListener("click", async () => {
     if (!currentTalent) return;
@@ -66,6 +70,11 @@ function bindOnce() {
     const file = audioInput.files?.[0];
     if (!file) {
       showToast("Please choose a voice reference audio file first.", true);
+      return;
+    }
+    const script = document.getElementById("pfVoiceScript").value.trim();
+    if (!script) {
+      showToast("Please write a voice script for the audio sample to say.", true);
       return;
     }
 
@@ -78,7 +87,12 @@ function bindOnce() {
       // Audio rides base64-in-JSON, like reference images: multipart of real
       // binary above ~1.2 MB dies with an opaque 503 on this deployment.
       const audioEntry = await toBase64Image(file);
-      const talent = await generateVoiceSample(currentTalent.id, audioEntry);
+      const talent = await generateVoiceSample(
+        currentTalent.id,
+        audioEntry,
+        script,
+        document.getElementById("pfVoiceTrimDuration").value,
+      );
       currentTalent = talent;
       status.innerHTML = "";
       renderVoiceResult(talent);
@@ -90,6 +104,19 @@ function bindOnce() {
       genBtn.disabled = false;
     }
   });
+}
+
+/** Same rule as the pipeline: re-derive from the original pick, never from the
+ * already-shortened clip, so switching 30s -> 60s can still reach 60 seconds. */
+async function refreshPfVoiceSample() {
+  if (!pfVoiceSourceFile) {
+    showVoicePreview(null);
+    return;
+  }
+  showVoicePreview(await prepareVoiceUpload(document.getElementById("pfVoiceAudio"), {
+    maxSeconds: Number(document.getElementById("pfVoiceTrimDuration").value),
+    sourceFile: pfVoiceSourceFile,
+  }));
 }
 
 function showVoicePreview(file) {
@@ -133,6 +160,8 @@ export async function renderProfile(id) {
   document.getElementById("pfWardrobeMeta").innerHTML = "";
   document.getElementById("pfVoiceStatus").innerHTML = "";
   document.getElementById("pfVoiceResult").innerHTML = "";
+  document.getElementById("pfVoiceScript").value = "";
+  document.getElementById("pfVoiceTrimDuration").value = "60";
   const voiceAudioInput = document.getElementById("pfVoiceAudio");
   const pendingAudio = takePendingVoiceAudio();
   if (pendingAudio) {
@@ -141,10 +170,12 @@ export async function renderProfile(id) {
     voiceAudioInput.files = dt.files;
     // Assigning .files fires no change event, so the input's own handler never
     // runs and this file would be sent at its original rate. Normalise it here.
-    prepareVoiceUpload(voiceAudioInput).then((prepared) => showVoicePreview(prepared ?? pendingAudio));
+    pfVoiceSourceFile = pendingAudio;
+    refreshPfVoiceSample();
     document.getElementById("pfVoiceStatus").innerHTML = `<div class="review-note">Voice sample carried over from intake — ready to generate.</div>`;
   } else {
     voiceAudioInput.value = "";
+    pfVoiceSourceFile = null;
     showVoicePreview(null);
   }
 

@@ -706,11 +706,12 @@ async function waitForCompletion(promptId, apiKey, signal) {
   }
 }
 
-async function runVoiceCloning(apiKey, twinName, audioFile, signal) {
+async function runVoiceCloning(apiKey, script, audioFile, signal, trimDuration) {
   const uploadedAudio = await uploadImage(audioFile, apiKey);
   const { workflow, saveAudioNodeId } = buildVoiceCloningPayload(voiceWorkflowGraph, {
-    twinName,
+    script,
     audioFilename: uploadedAudio.filename,
+    trimDuration,
   });
 
   const promptId = await submitWorkflow(workflow, apiKey);
@@ -1151,9 +1152,14 @@ const server = http.createServer(async (req, res) => {
         const talentId = randomUUID();
         let voiceAssets = {};
         if (body.audio) {
+          const voiceScript = String(body.voiceScript || "").trim();
+          if (!voiceScript) {
+            sendJson(res, { error: "Please write a voice script for the audio sample to say." }, 400);
+            return;
+          }
           const audioFile = decodeAudioFile(body.audio);
           const { asset } = await withFreshKeyRetry(user, apiKey, (key) =>
-            runVoiceCloning(key, name, audioFile));
+            runVoiceCloning(key, voiceScript, audioFile, undefined, body.voiceTrimDuration));
           const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, apiKey);
           const ext = extname(asset.filename).toLowerCase() || ".mp3";
           const stored = await storeTalentFile(
@@ -1248,10 +1254,15 @@ const server = http.createServer(async (req, res) => {
           sendJson(res, { error: "Please upload a voice sample audio file." }, 400);
           return;
         }
+        const voiceScript = String(body.voiceScript || "").trim();
+        if (!voiceScript) {
+          sendJson(res, { error: "Please write a voice script for the audio sample to say." }, 400);
+          return;
+        }
         const audioFile = decodeAudioFile(body.audio);
 
         const { asset } = await withFreshKeyRetry(user, confirmedKey, (key) =>
-          runVoiceCloning(key, talent.name, audioFile));
+          runVoiceCloning(key, voiceScript, audioFile, undefined, body.voiceTrimDuration));
         const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
 
         // Blob-backed, like every other talent asset: the local disk is
@@ -1282,15 +1293,19 @@ const server = http.createServer(async (req, res) => {
         // base64-in-JSON, like every other binary upload here: multipart bodies
         // over ~1.2 MB fail on Vercel and voice samples routinely exceed that.
         const body = await readJsonBody(req);
-        const name = String(body.name || "").trim();
+        const voiceScript = String(body.voiceScript || "").trim();
         if (!body.audio) {
           sendJson(res, { error: "Please upload a voice sample audio file." }, 400);
+          return;
+        }
+        if (!voiceScript) {
+          sendJson(res, { error: "Please write a voice script for the audio sample to say." }, 400);
           return;
         }
         const audioFile = decodeAudioFile(body.audio);
 
         const { asset } = await withFreshKeyRetry(user, confirmedKey, (key) =>
-          runVoiceCloning(key, name, audioFile));
+          runVoiceCloning(key, voiceScript, audioFile, undefined, body.voiceTrimDuration));
         const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
         const ext = extname(asset.filename).toLowerCase();
         const contentType = ext === ".wav" ? "audio/wav" : "audio/mpeg";

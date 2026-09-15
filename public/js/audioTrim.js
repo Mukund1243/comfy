@@ -1,12 +1,21 @@
 import { showToast } from "./util.js";
 
-const MAX_DURATION_SEC = 15;
+// The reference length the user picks in the pipeline. Comfy trims to the same
+// duration inside the workflow, so sending more than this is pure waste.
+const ALLOWED_DURATIONS_SEC = [30, 60];
+const MAX_DURATION_SEC = 60;
+
+function resolveMaxSeconds(value) {
+  const parsed = Number(value);
+  return ALLOWED_DURATIONS_SEC.includes(parsed) ? parsed : MAX_DURATION_SEC;
+}
 
 // Speech, not music. The clip only has to carry a voice, and the whole request
 // -- four photos and this -- has to fit Vercel's 4.5 MB body limit. At the
-// source rate a 15s stereo 44.1kHz clip is 2.6 MB of WAV before base64 inflates
-// it by a third, which on its own pushed real uploads over the limit and
-// answered "Request Entity Too Large".
+// source rate a 60s stereo 44.1kHz clip is 10 MB of WAV before base64 inflates
+// it by a third; even 15s of it pushed real uploads over the limit and answered
+// "Request Entity Too Large". Mono 16kHz is the usual rate for a cloning
+// reference and puts 60s at 1.8 MB.
 const TARGET_SAMPLE_RATE = 16000;
 
 /**
@@ -41,14 +50,14 @@ function trimAtSourceRate(ctx, audioBuffer, seconds) {
   return out;
 }
 
-async function trimAudioTo15s(file) {
+async function trimVoiceSample(file, maxSeconds = MAX_DURATION_SEC) {
   const arrayBuffer = await file.arrayBuffer();
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
   const ctx = new AudioCtx();
   try {
     const audioBuffer = await ctx.decodeAudioData(arrayBuffer);
-    const trimmed = audioBuffer.duration > MAX_DURATION_SEC;
-    const seconds = Math.min(audioBuffer.duration, MAX_DURATION_SEC);
+    const trimmed = audioBuffer.duration > maxSeconds;
+    const seconds = Math.min(audioBuffer.duration, maxSeconds);
 
     const speech = (await toMonoSpeechBuffer(audioBuffer, seconds))
       ?? (trimmed ? trimAtSourceRate(ctx, audioBuffer, seconds) : null);
@@ -57,7 +66,7 @@ async function trimAudioTo15s(file) {
 
     const wavBlob = encodeWav(speech);
     const baseName = file.name.replace(/\.[^.]+$/, "");
-    const suffix = trimmed ? "-15s" : "-voice";
+    const suffix = trimmed ? `-${maxSeconds}s` : "-voice";
     const converted = new File([wavBlob], `${baseName}${suffix}.wav`, { type: "audio/wav" });
 
     // An already-compressed upload (mp3/m4a) can be smaller than any WAV, so
@@ -121,12 +130,15 @@ function encodeWav(audioBuffer) {
  * and the previous file's waveform still on screen. A failure here keeps the
  * original file and says so.
  */
-async function prepareVoiceUpload(input) {
-  const rawFile = input.files?.[0] ?? null;
+async function prepareVoiceUpload(input, { maxSeconds, sourceFile } = {}) {
+  // sourceFile lets the caller re-derive from the user's untouched pick: a clip
+  // already cut to 30s cannot be grown back when they switch to 60s.
+  const rawFile = sourceFile ?? input.files?.[0] ?? null;
   if (!rawFile) return null;
 
+  const limit = resolveMaxSeconds(maxSeconds);
   try {
-    const { file, trimmed } = await trimAudioTo15s(rawFile);
+    const { file, trimmed } = await trimVoiceSample(rawFile, limit);
 
     // Swap whenever the file changed, not only when it was trimmed. Every
     // consumer reads input.files, so a downsample that is not written back here
@@ -140,7 +152,7 @@ async function prepareVoiceUpload(input) {
 
     // Only trimming is worth telling the user about; the format change is not
     // something they chose or need to act on.
-    if (trimmed) showToast(`Voice sample trimmed to the first ${MAX_DURATION_SEC} seconds.`);
+    if (trimmed) showToast(`Voice sample trimmed to the first ${limit} seconds.`);
     return file;
   } catch (error) {
     console.warn("Could not trim voice sample:", error);
@@ -149,4 +161,12 @@ async function prepareVoiceUpload(input) {
   }
 }
 
-export { trimAudioTo15s, prepareVoiceUpload, encodeWav, MAX_DURATION_SEC, TARGET_SAMPLE_RATE };
+export {
+  trimVoiceSample,
+  prepareVoiceUpload,
+  encodeWav,
+  resolveMaxSeconds,
+  ALLOWED_DURATIONS_SEC,
+  MAX_DURATION_SEC,
+  TARGET_SAMPLE_RATE,
+};

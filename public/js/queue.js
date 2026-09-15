@@ -113,6 +113,8 @@ async function processQueue() {
       referenceImages: encoded.slice(0, 4),
       clientOutfitImage: payload.clientOutfitFile ? encoded[4] : null,
       audio,
+      voiceScript: payload.voiceScript,
+      voiceTrimDuration: payload.voiceTrimDuration,
     });
 
     next.talentId = pending.id;

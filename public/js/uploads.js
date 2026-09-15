@@ -1,19 +1,28 @@
 // Images ride base64 inside a JSON body. Measured on this deployment: a JSON
 // body carries 4 MB of incompressible data, while multipart of the same data
-// dies at ~1.2 MB with an opaque 503. Base64 inflates by 4/3, so 2.2 MB of
-// image bytes lands near 2.9 MB encoded, inside that ceiling with margin.
+// dies at ~1.2 MB with an opaque 503. Base64 inflates by 4/3, so 3.0 MB of
+// raw bytes lands near 4.0 MB encoded, inside that ceiling with margin.
 // Note: compressible filler survives far longer, so do not re-measure these
 // limits with synthetic repeated bytes -- it will read far too optimistic.
 // Each rung is tried in order until the whole batch fits the budget.
+// Intermediate rungs matter more than they look: a 60s voice sample takes 1.8 MB
+// of the pool, and with a coarse ladder the photos missed 1536 by a little and
+// fell all the way to 1280, losing far more detail than the budget required.
 const UPLOAD_STEPS = [
   { edge: 2048, quality: 0.9 },
+  { edge: 1792, quality: 0.87 },
   { edge: 1536, quality: 0.85 },
+  { edge: 1408, quality: 0.83 },
   { edge: 1280, quality: 0.8 },
+  { edge: 1152, quality: 0.76 },
   { edge: 1024, quality: 0.72 },
   { edge: 832, quality: 0.65 },
 ];
 
-export const MAX_TOTAL_UPLOAD_BYTES = 2.2 * 1024 * 1024;
+// Pooled across photos AND the voice sample -- prepareUploads subtracts the
+// audio first. A 60s reference clip is 1.8 MB of that pool on its own, so the
+// budget has to be the real ceiling rather than the old images-only figure.
+export const MAX_TOTAL_UPLOAD_BYTES = 3.0 * 1024 * 1024;
 
 async function shrinkImage(file, maxEdge, quality) {
   const bitmap = await createImageBitmap(file);
