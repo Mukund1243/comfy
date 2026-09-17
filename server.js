@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 
 import {
+  TALENT_ASSET_NODES,
   WARDROBE_ITEMS,
   buildComfyUIPayload,
   getWorkflowSummary,
@@ -80,13 +81,6 @@ const PUBLIC_DIR = join(ROOT, "public");
 const GENERATED_DIR = join(PUBLIC_DIR, "generated");
 const COMFYUI_ENV_PATH = resolve("C:/Users/Administrator/Documents/Comfyui/.env.local");
 
-const TALENT_ASSET_NODES = {
-  "209": { key: "characterDownload", base: "character-download", label: "character sheet" },
-  "89": { key: "editorial1", base: "editorial-1", label: "editorial 1" },
-  "90": { key: "editorial2", base: "editorial-2", label: "editorial 2" },
-  "91": { key: "editorial3", base: "editorial-3", label: "editorial 3" },
-  "114": { key: "video", base: "video", label: "video" },
-};
 
 const PORT = Number.parseInt(process.env.PORT ?? "3000", 10);
 const COMFYUI_ENDPOINT = process.env.COMFYUI_URL ?? "https://cloud.comfy.org";
