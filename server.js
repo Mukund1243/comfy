@@ -4,6 +4,7 @@ import { basename, extname, join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 
+import { isRateLimitError, rateLimitFailure, retryRateLimited } from "./lib/rateLimitRetry.js";
 import {
   TALENT_ASSET_NODES,
   WARDROBE_ITEMS,
@@ -764,6 +765,47 @@ async function removeTalentFiles(talentId) {
   if (blobs.length) await blobDel(blobs.map((blob) => blob.url));
 }
 
+/**
+ * True for exactly one caller per (talent, step), across every instance. Blob
+ * refuses to create a pathname that already exists when allowOverwrite is
+ * false; measured against the live store, 8 simultaneous writers to one path
+ * produced exactly 1 winner, three runs out of three.
+ */
+async function claimTalentStep(talentId, step) {
+  if (!useBlobStorage()) {
+    const dir = join(GENERATED_DIR, talentId, "claims");
+    await mkdir(dir, { recursive: true });
+    try {
+      await writeFile(join(dir, step), "", { flag: "wx" });
+      return true;
+    } catch (error) {
+      if (error.code === "EEXIST") return false;
+      throw error;
+    }
+  }
+
+  try {
+    await put(`talents/${talentId}/claims/${step}`, "1", {
+      access: "public",
+      contentType: "text/plain",
+      addRandomSuffix: false,
+      allowOverwrite: false,
+    });
+    return true;
+  } catch (error) {
+    if (/already exists/i.test(error?.message || "")) return false;
+    throw error;
+  }
+}
+
+/** Reads back a JSON file written by storeTalentFile, locally or from Blob. */
+async function readTalentJson(url) {
+  if (url.startsWith("/")) return JSON.parse(await readFile(join(PUBLIC_DIR, url), "utf8"));
+  const response = await fetch(url, { cache: "no-store" });
+  if (!response.ok) throw new Error(`Could not read the stored workflow (${response.status}).`);
+  return response.json();
+}
+
 function contentTypeFor(filename, kind) {
   return CONTENT_TYPES[extname(filename).toLowerCase()]
     ?? (kind === "video" ? "video/mp4" : "image/png");
@@ -1170,6 +1212,15 @@ const server = http.createServer(async (req, res) => {
         const result = await withFreshKeyRetry(user, apiKey, (key) =>
           submitComfyGeneration(key, body));
 
+        // The exact graph that was submitted, uploaded filenames included, so a
+        // rate-limited render can be resubmitted from a later poll.
+        const storedWorkflow = await storeTalentFile(
+          talentId,
+          "workflow.json",
+          Buffer.from(JSON.stringify(result.workflow)),
+          "application/json",
+        );
+
         // References are stored now, while their bytes are still in hand; the
         // finalize step runs in a later request that no longer has them.
         const references = [];
@@ -1193,6 +1244,8 @@ const server = http.createServer(async (req, res) => {
           wardrobe: result.payload.wardrobe,
           clientOutfitUsed: result.payload.wardrobe?.source === "client",
           promptId: result.promptId,
+          workflowUrl: storedWorkflow.url,
+          retries: 0,
           assets: voiceAssets,
           references,
         });
@@ -1364,8 +1417,19 @@ const server = http.createServer(async (req, res) => {
 
         const job = await readJobState(talent.promptId, apiKey);
         if (job.state === "failed") {
-          const updated = await updateTalent(id, { status: "failed", error: job.error });
-          sendJson(res, { state: "failed", error: job.error, talent: updated });
+          const retry = await retryRateLimited(talent, job, {
+            updateTalent,
+            claimStep: claimTalentStep,
+            loadWorkflow: readTalentJson,
+            submit: (workflow) => submitWorkflow(workflow, apiKey),
+          });
+          if (retry) {
+            sendJson(res, retry);
+            return;
+          }
+          const error = isRateLimitError(job.error) ? rateLimitFailure(talent.retries ?? 0) : job.error;
+          const updated = await updateTalent(id, { status: "failed", error });
+          sendJson(res, { state: "failed", error, talent: updated });
           return;
         }
         if (job.state === "running") {

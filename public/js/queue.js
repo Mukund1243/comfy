@@ -4,7 +4,9 @@ import { showToast } from "./util.js";
 import { refresh } from "./router.js";
 
 const POLL_INTERVAL_MS = 5000;
-const MAX_WAIT_MS = 20 * 60 * 1000;
+// A render takes 3-11 minutes; a rate-limited one waits 45s then 90s and
+// reruns its failed nodes, so the ceiling has to cover two retries.
+const MAX_WAIT_MS = 30 * 60 * 1000;
 
 const queue = [];
 let processing = false;
@@ -77,7 +79,7 @@ async function waitForTalent(job) {
     await new Promise((resolve) => setTimeout(resolve, POLL_INTERVAL_MS));
   }
 
-  throw new Error("Timed out after 20 minutes. The job may still finish in Comfy Cloud.");
+  throw new Error("Timed out after 30 minutes. The job may still finish in Comfy Cloud.");
 }
 
 async function processQueue() {
