@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 
 import { isRateLimitError, rateLimitFailure, retryRateLimited } from "./lib/rateLimitRetry.js";
+import { addUsage, cappedEnd, estimateUsageUsd } from "./lib/usageEstimate.js";
 import {
   TALENT_ASSET_NODES,
   WARDROBE_ITEMS,
@@ -702,6 +703,7 @@ async function waitForCompletion(promptId, apiKey, signal) {
 }
 
 async function runVoiceCloning(apiKey, script, audioFile, signal, trimDuration) {
+  const startedAt = Date.now();
   const uploadedAudio = await uploadImage(audioFile, apiKey);
   const { workflow, saveAudioNodeId } = buildVoiceCloningPayload(voiceWorkflowGraph, {
     script,
@@ -715,7 +717,7 @@ async function runVoiceCloning(apiKey, script, audioFile, signal, trimDuration) 
   if (!asset) {
     throw new Error("Voice generation completed but no audio output was found.");
   }
-  return { asset, promptId };
+  return { asset, promptId, startedAt, endedAt: Date.now() };
 }
 
 async function downloadComfyAsset(filename, subfolder, type, apiKey) {
@@ -1186,6 +1188,7 @@ const server = http.createServer(async (req, res) => {
         // while the character sheet renders. Blocking is safe inside Vercel's
         // 300s limit; the long character-sheet render stays submit-then-poll.
         const talentId = randomUUID();
+        const usageStartedAt = Date.now();
         let voiceAssets = {};
         if (body.audio) {
           const voiceScript = String(body.voiceScript || "").trim();
@@ -1246,6 +1249,7 @@ const server = http.createServer(async (req, res) => {
           promptId: result.promptId,
           workflowUrl: storedWorkflow.url,
           retries: 0,
+          usageStartedAt,
           assets: voiceAssets,
           references,
         });
@@ -1308,7 +1312,7 @@ const server = http.createServer(async (req, res) => {
         }
         const audioFile = decodeAudioFile(body.audio);
 
-        const { asset } = await withFreshKeyRetry(user, confirmedKey, (key) =>
+        const { asset, startedAt, endedAt } = await withFreshKeyRetry(user, confirmedKey, (key) =>
           runVoiceCloning(key, voiceScript, audioFile, undefined, body.voiceTrimDuration));
         const buffer = await downloadComfyAsset(asset.filename, asset.subfolder, asset.type, confirmedKey);
 
@@ -1316,7 +1320,10 @@ const server = http.createServer(async (req, res) => {
         // read-only on Vercel and wiped between requests.
         const ext = extname(asset.filename) || ".mp3";
         const stored = await storeTalentFile(id, `voice-sample${ext}`, buffer, CONTENT_TYPES[ext] || "audio/mpeg");
-        const updated = await updateTalentAsset(id, "voiceSample", { url: stored.url });
+        await updateTalentAsset(id, "voiceSample", { url: stored.url });
+        const usage = await estimateUsageUsd({ endpoint: COMFYUI_ENDPOINT, apiKey: confirmedKey, startedAt, endedAt });
+        const current = await getTalent(id);
+        const updated = await updateTalent(id, { usage: addUsage(current?.usage, usage) });
         sendJson(res, { talent: updated });
       } catch (error) {
         sendJson(res, {
@@ -1457,8 +1464,19 @@ const server = http.createServer(async (req, res) => {
 
         // Merge, never replace: a voice sample cloned at submit time already
         // lives in talent.assets and is not part of this render's outputs.
+        // Twins submitted before this change have no usageStartedAt; their
+        // createdAt is the same moment to within a few seconds.
+        const startedAt = talent.usageStartedAt ?? Date.parse(talent.createdAt);
+        const usage = await estimateUsageUsd({
+          endpoint: COMFYUI_ENDPOINT,
+          apiKey,
+          startedAt,
+          endedAt: cappedEnd(startedAt, Date.now()),
+        });
+
         const updated = await updateTalent(id, {
           status: "ready",
+          usage: addUsage(talent.usage, usage),
           missingAssets: missing,
           error: missing.length
             ? `This twin is missing its ${missing.join(", ")}. Everything else rendered and is `
